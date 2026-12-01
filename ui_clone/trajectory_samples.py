@@ -81,7 +81,7 @@ def sample_points(
     for target in targets:
         usable = False
         target_ids = (source_ids or {}).get(target)
-        for entry in runtime.get("scrollLinkedStyles", []):
+        for entry in runtime.get("scrollLinkedStyles") or []:  # Modified by IMSsensory (fork): dump may carry null
             if not isinstance(entry, dict):
                 continue
             entry_matches = entry.get("selector") == target or (

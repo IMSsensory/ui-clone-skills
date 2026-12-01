@@ -82,6 +82,18 @@
       const tag = el.tagName.toLowerCase();
       if (tag === "script" || tag === "style" || tag === "link" || tag === "noscript") return;
       if (isAnonymousCaptureOverlay(el)) return;
+      // Modified by IMSsensory (fork): HubSpot web-interactives containers are
+      // infrastructure injected by an external runtime, not page sections. They
+      // are non-deterministically present: measured on electrosonic.com with the
+      // standard capture configuration, document.querySelector(
+      //   "#hs-web-interactives-top-anchor") returns null on the LIVE reference,
+      // while structure.json (captured when the widget did load) carries it, so
+      // the impl renders it and the ref does not. That asymmetry made it an
+      // "extra impl section absent from ref" failure. Excluded by PROVENANCE
+      // (the widget container id), symmetrically on both sides, so a load where
+      // the widget IS present is enumerated the same way. Its geometry is still
+      // gated: geometry-sanity measures it by name out of section-map.json.
+      if (el.id && /^hs-web-interactives-/.test(el.id)) return;
       // Transpiler-emitted uncovered fragments (scaffold-to-jsx.sh
       // _UncoveredHead / _UncoveredAfter*) are stamped data-uncovered and are
       // NOT section-map sections — they carry ref content section-map.json never
@@ -92,7 +104,20 @@
       // <div> demotion), which the large-div promotion below otherwise defeats.
       // The ref has no data-uncovered nodes, so ref-vs-ref self-pass is
       // unaffected.
-      if (el.getAttribute && el.getAttribute("data-uncovered") !== null) return;
+      // Modified by IMSsensory (fork): descend into the wrapper instead of
+      // cutting off its subtree. The wrapper itself is not a section-map
+      // section and must not be enumerated, but its semantic descendants are
+      // real page sections the LIVE REFERENCE enumerates directly (the ref has
+      // no data-uncovered wrappers at all). Returning here made every section
+      // inside _UncoveredHead / _UncoveredAfter* unmeasurable on the impl side
+      // while the ref still produced them, so ref index 0 (header.main-header)
+      // got y-order-paired against whatever impl section happened to sit at
+      // index 0. Measured on electrosonic.com: ref header h=124 paired against
+      // impl div#hs-web-interactives-top-anchor h=900, AE/Mpx 566935.
+      if (el.getAttribute && el.getAttribute("data-uncovered") !== null) {
+        if (el.children.length > 0) collect(el, depth + 1);
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const h = rect.height;
       if (h < 50 || rect.width < 100) {

@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 if sys.argv[1] == "--missing-required":
     out_path = Path(sys.argv[2])
@@ -343,7 +343,14 @@ def url_basename(u: str) -> str:
     parsed = urlparse(u)
     path = parsed.path or u
     name = path.rstrip("/").split("/")[-1].split("?")[0]
-    return name.lower()
+    # Modified by IMSsensory (fork).
+    # Percent-decode before lowercasing: a ref URL carries the escaped form
+    # ("ES%20Homepage%20Video%20v7.webm") while the transferred file on disk
+    # carries the decoded one ("ES Homepage Video v7.webm"), so comparing the
+    # raw escaped basename against the public/ map never matches and a
+    # correctly transferred, correctly referenced, runtime-loading video is
+    # reported as missing-from-public.
+    return unquote(name).lower()
 
 
 def is_in_public(basename: str) -> list[str]:

@@ -509,7 +509,8 @@ _SCROLL_SETTLE_JS = (
 # shallow: beyond a few levels the ancestor stops being the control that opens
 # the panel and becomes an unrelated layout wrapper.
 MAX_OPENER_CANDIDATES = 4
-MAX_OPENER_ANCESTOR_DEPTH = 6
+# Modified by IMSsensory (fork): raised from 6 so a mega-menu opener 8 ancestors up is still found.
+MAX_OPENER_ANCESTOR_DEPTH = 12
 OPENER_SETTLE_MS = 450
 MAX_ADAPTIVE_SCROLL_PROBES = 24
 ADAPTIVE_SCROLL_STEP_PX = 600
@@ -664,9 +665,14 @@ def _resolve_target_js(literal: str, marker: str) -> str:
         f"for(const stale of document.querySelectorAll('[{REGION_MARKER_ATTRIBUTE}]'))"
         f"stale.removeAttribute('{REGION_MARKER_ATTRIBUTE}');"
         "let chosen=null,beyondExtent=0,maxBlockedBottom=0;"
+        # Modified by IMSsensory (fork): focus() a sub-threshold target to measure its focused box, then restore activeElement.
+        "const __prevActive=document.activeElement;"
         "for(const el of nodes){"
-        "const initial=el.getBoundingClientRect();"
-        f"if(initial.width<{MIN_HOVER_TARGET_PX}||initial.height<{MIN_HOVER_TARGET_PX})continue;"
+        "let initial=el.getBoundingClientRect();"
+        f"if(initial.width<{MIN_HOVER_TARGET_PX}||initial.height<{MIN_HOVER_TARGET_PX}){{"
+        "if(typeof el.focus==='function'){el.focus({preventScroll:true});"
+        "initial=el.getBoundingClientRect();}"
+        f"if(initial.width<{MIN_HOVER_TARGET_PX}||initial.height<{MIN_HOVER_TARGET_PX})continue;}}"
         "const absoluteBottom=initial.bottom+window.scrollY;"
         "if(absoluteBottom>document.documentElement.scrollHeight+2){"
         "beyondExtent++;maxBlockedBottom=Math.max(maxBlockedBottom,absoluteBottom);"
@@ -678,6 +684,10 @@ def _resolve_target_js(literal: str, marker: str) -> str:
         "if(cx<0||cy<0||cx>window.innerWidth||cy>window.innerHeight)continue;"
         "const hit=document.elementFromPoint(cx,cy);"
         "if(hit&&(hit===el||el.contains(hit))){chosen=el;break;}"
+        "}"
+        "if(document.activeElement!==__prevActive){"
+        "try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();}catch(e){}"
+        "try{if(__prevActive&&__prevActive.focus)__prevActive.focus({preventScroll:true});}catch(e){}"
         "}"
         "if(!chosen)return {found:false,matches:nodes.length,"
         "blockedBeyondExtent:beyondExtent>0,beyondExtent,maxBlockedBottom,"

@@ -7295,13 +7295,21 @@ if _uncovered:
         last = k
 
     def _insert_index(order):
-        """Largest section index whose doc key <= order; -1 => before all."""
+        """Largest section index whose doc key <= order; -1 => before all.
+
+        Modified by IMSsensory (fork).
+        The scan must cover the whole of `ff`, with no early break: `ff` is
+        built from section-map.json declaration order, which follows VISUAL
+        position, while the keys are DOCUMENT positions, so the two disagree
+        whenever a section is a fixed/absolute overlay appended late in the
+        body. Breaking on the first larger key then buckets every uncovered
+        fragment into the "before all sections" group, which puts the page
+        footer at the top of the document.
+        """
         idx = -1
         for i, k in enumerate(ff):
             if k <= order:
                 idx = i
-            else:
-                break
         return idx
 
     groups = {}  # insert_index -> [nodes] (document order preserved)
