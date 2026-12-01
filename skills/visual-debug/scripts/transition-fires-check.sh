@@ -279,6 +279,12 @@ function affectedSnap(el, e){
       filter: cs.filter,
       backgroundImage: cs.backgroundImage,
       fontWeight: cs.fontWeight,
+      // Modified by IMSsensory (fork): SVG paint channels, so an
+      // affectedTarget like `svg circle` (`:hover svg circle { stroke: white }`)
+      // is measurable instead of "no declared visual properties".
+      fill: cs.fill,
+      stroke: cs.stroke,
+      textDecorationLine: cs.textDecorationLine,
       width: r.width,
       height: r.height,
     };
@@ -304,6 +310,11 @@ function snap(el, e){
     s.filter = cs.filter;
     s.backgroundImage = cs.backgroundImage;
     s.fontWeight = cs.fontWeight;
+    // Modified by IMSsensory (fork): text-decoration-line is a common
+    // :hover-only channel (`.utility a:hover { text-decoration: underline }`)
+    // that none of the colour fields can see when the decoration colour
+    // equals the text colour.
+    s.textDecorationLine = cs.textDecorationLine;
     const pseudoSig = (pseudo) => {
       const ps = getComputedStyle(el, pseudo);
       return [
@@ -662,7 +673,12 @@ const tfOpenerWalk = async (seeds, maxAttempts) => {
   await tfWithNavGuards(async (guard) => {
     let cur = seed.parentElement;
     let depth = 0;
-    while (cur && cur !== document.body && depth < 6 && result.attempts.length < maxAttempts) {
+    // Modified by IMSsensory (fork): depth 6 -> 12. The mega-menu panel
+    // (.menu__item--mega) that owns every .button--bordered on
+    // electrosonic.com sits 8 ancestors above the button, so a 6-level walk
+    // returned "no-candidate" six times and the entry failed as dead while
+    // the capture-side region probe (already at 12) had measured the hover.
+    while (cur && cur !== document.body && depth < 12 && result.attempts.length < maxAttempts) {
       const pick = tfPickOpener(cur, seed, tried);
       if (!pick.opener) {
         result.levels.push(pick.pickedBy);

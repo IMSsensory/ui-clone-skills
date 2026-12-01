@@ -436,7 +436,10 @@ def _any_visual_change(before: dict, after: dict, *, top: bool = True) -> bool:
         before.get(key) is not None
         and after.get(key) is not None
         and str(before.get(key)) != str(after.get(key))
-        for key in ("fontWeight", "pseudoBefore", "pseudoAfter")
+        # Modified by IMSsensory (fork): textDecorationLine added (underline-
+        # only :hover rules were judged dead when the decoration colour equals
+        # the text colour).
+        for key in ("fontWeight", "pseudoBefore", "pseudoAfter", "textDecorationLine")
     )
     return (
         _opacity_changed(before, after)
@@ -639,6 +642,12 @@ _HOVER_PROPERTY_FIELDS = {
     "fontweight": "fontWeight",
     "width": "width",
     "height": "height",
+    # Modified by IMSsensory (fork): SVG paint + text-decoration-line channels,
+    # captured by affectedSnap()/snap() in transition-fires-check.sh.
+    "fill": "fill",
+    "stroke": "stroke",
+    "textdecorationline": "textDecorationLine",
+    "textdecoration": "textDecorationLine",
 }
 
 
