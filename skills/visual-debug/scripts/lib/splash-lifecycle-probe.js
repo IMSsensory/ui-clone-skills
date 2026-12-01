@@ -283,6 +283,15 @@
       position === "fixed" ||
       (position === "absolute" && (Number.isFinite(z) ? z : 0) >= 10);
     if (!overlayish) return null;
+    // Modified by IMSsensory (fork): a fixed container that paints nothing
+    // itself (transparent background, no border, no shadow, no own text) and
+    // whose descendants are all hidden or transparent is an anchor reserved
+    // for later content (observed: HubSpot web-interactives top anchor, a
+    // 1440x900 fixed z-index:9999 box whose only child is opacity:0). It
+    // covers the viewport without showing anything, so it cannot be a splash;
+    // treating it as one reports a never-exiting overlay on a page that
+    // paints no overlay at all. Checked identically on both sides.
+    if (!paintsSelf(el, style) && !hasVisibleDescendant(el, 0)) return null;
     var pageSurfaceAncestor = el.closest ? el.closest("main,section,article,[role='main']") : null;
     // A fixed, base-layer child of a semantic page region is commonly a hero
     // canvas/stage. It can cover the viewport for the whole first-load window,
@@ -307,6 +316,48 @@
       position: position,
       pageSurface: pageSurface,
     };
+  }
+
+  // Modified by IMSsensory (fork): paint detection for the empty-anchor rule.
+  function colorPaints(value) {
+    var v = String(value || "").trim().toLowerCase();
+    if (!v || v === "transparent") return false;
+    var m = v.match(/rgba?\(([^)]+)\)/);
+    if (!m) return true;
+    var parts = m[1].split(",");
+    if (parts.length < 4) return true;
+    return parseFloat(parts[3]) > 0.05;
+  }
+  function paintsSelf(el, style) {
+    if (!style) return false;
+    if (colorPaints(style.backgroundColor)) return true;
+    if (style.backgroundImage && style.backgroundImage !== "none") return true;
+    if (style.boxShadow && style.boxShadow !== "none") return true;
+    var bw = parseFloat(style.borderTopWidth || "0") + parseFloat(style.borderBottomWidth || "0") +
+      parseFloat(style.borderLeftWidth || "0") + parseFloat(style.borderRightWidth || "0");
+    if (bw > 0 && colorPaints(style.borderTopColor)) return true;
+    var tag = String(el.tagName || "").toLowerCase();
+    if (tag === "img" || tag === "video" || tag === "canvas" || tag === "svg" || tag === "iframe" || tag === "picture") return true;
+    for (var i = 0; i < el.childNodes.length; i += 1) {
+      var node = el.childNodes[i];
+      if (node.nodeType === 3 && String(node.textContent || "").trim()) return colorPaints(style.color);
+    }
+    return false;
+  }
+  function hasVisibleDescendant(el, depth) {
+    if (!el || depth > 12) return false;
+    var kids = el.children || [];
+    for (var i = 0; i < kids.length && i < 200; i += 1) {
+      var child = kids[i];
+      var cs = getComputedStyle(child);
+      if (!cs || cs.display === "none" || cs.visibility === "hidden") continue;
+      if (parseFloat(cs.opacity || "1") <= 0.05) continue;
+      var r = child.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (paintsSelf(child, cs)) return true;
+      if (hasVisibleDescendant(child, depth + 1)) return true;
+    }
+    return false;
   }
 
   function nodeIdentityFor(el) {

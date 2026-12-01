@@ -451,7 +451,23 @@ $(hover_state_snapshot_js)
     const selectVisibleCandidate = () => {
       const visibleCandidates = visibleCandidatesAtCurrentPosition();
       if (forcedMatchIndex !== null) {
-        return visibleCandidates.find((candidate) => candidate.matchIndex === forcedMatchIndex) || null;
+        const forced = visibleCandidates.find((candidate) => candidate.matchIndex === forcedMatchIndex);
+        if (forced) return forced;
+        // Modified by IMSsensory (fork): the forced index comes from the other
+        // side's match list. One JS-injected anchor missing on this side
+        // (observed: Mapbox's <a class="mapboxgl-ctrl-logo">, 157 vs 156 <a>)
+        // shifts every later index by one, so the forced index names a
+        // neighbour and the run is reported unmeasurable although the target
+        // renders. Fall back to the nearest-index visible candidate at the
+        // forced scroll position and record the shift instead of giving up.
+        if (forcedScrollY !== null && visibleCandidates.length) {
+          const sorted = visibleCandidates.slice().sort((left, right) =>
+            (Math.abs(left.matchIndex - forcedMatchIndex) - Math.abs(right.matchIndex - forcedMatchIndex)) ||
+            (left.complexity - right.complexity));
+          sorted[0].indexShift = sorted[0].matchIndex - forcedMatchIndex;
+          return sorted[0];
+        }
+        return null;
       }
       visibleCandidates.sort((left, right) =>
         (left.complexity - right.complexity) || (left.matchIndex - right.matchIndex));
@@ -461,6 +477,7 @@ $(hover_state_snapshot_js)
     let probeIndex = null;
     let selected = selectVisibleCandidate();
     let el = selected ? selected.el : null;
+    if (selected && selected.indexShift) fallbackReason = 'forced-index-shifted:' + selected.indexShift;
     if (!el && forcedScrollY === null) {
       for (const candidate of matches) {
         if (!rendered(candidate)) continue;
@@ -1610,7 +1627,7 @@ if [[ "$ACTION" == "scroll" ]]; then
   # run identity (orig/impl URL, viewport, action, dynamic-mask selectors,
   # script version); a mismatch is NOT resumable, so the stale frames + manifest
   # are wiped and recaptured below.
-  SCROLL_RUN_IDENTITY="$(printf '%s' "${ORIG_URL}|${IMPL_URL}|${VIEW_W}x${VIEW_H}|${ACTION}|${VIDEO_COMPARE_DYNAMIC_SELECTORS:-}|scrollv1" | python3 -c 'import sys,hashlib; print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null || echo "noid")"
+  SCROLL_RUN_IDENTITY="$(printf '%s' "${ORIG_URL}|${IMPL_URL}|${VIEW_W}x${VIEW_H}|${ACTION}|${VIDEO_COMPARE_DYNAMIC_SELECTORS:-}|scrollv2-settle" | python3 -c 'import sys,hashlib; print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null || echo "noid")"
 
   # Anti-contamination, resume-aware: the out-dir may hold
   # 60fps f-*.png frames from a prior time-indexed run. Always clear those and
@@ -1673,6 +1690,48 @@ print("1" if isinstance(v, dict) and v.get("range") else "0")' 2>/dev/null || ec
   # of a single viewport on a 22-viewport page, so every full-bleed
   # spec-declared dynamic section (the eatReal timer carousel at 41.8%) was
   # silently unmaskable and pos-024 failed at every fan-out viewport.
+  # Modified by IMSsensory (fork): settle lazy layout before the position sweep.
+  # Position fractions are computed against the LIVE scrollHeight at each
+  # sample. A reference whose below-the-fold images carry loading="lazy"
+  # grows while the sweep scrolls (electrosonic.com: 8062px at load, 9169px
+  # after one pass), so early samples use a shorter ruler than late ones and
+  # every frame after the first lazy band is phase-shifted against an impl
+  # that was already fully laid out. Walk the page once, wait for pending
+  # images, return to the top, and only then capture. Applied identically to
+  # both sides; the sweep reveals layout, it does not change the sample grid.
+  settle_lazy_layout() {
+    local session="$1" label="$2"
+    local settle_json
+    settle_json="$(agent-browser --session "$session" eval "(async () => {
+      const range = () => Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+      const before = document.documentElement.scrollHeight;
+      const step = Math.max(400, Math.floor(window.innerHeight * 0.75));
+      let passes = 0;
+      let last = -1;
+      while (passes < 4 && last !== document.documentElement.scrollHeight) {
+        last = document.documentElement.scrollHeight;
+        for (let y = 0; y <= range(); y += step) {
+          window.scrollTo({top: y, behavior: 'instant'});
+          window.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        window.scrollTo({top: range(), behavior: 'instant'});
+        await new Promise((r) => setTimeout(r, 200));
+        passes += 1;
+      }
+      const started = performance.now();
+      const pending = () => Array.from(document.images).filter((img) => !img.complete).length;
+      while (pending() > 0 && performance.now() - started < 4000) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      window.scrollTo({top: 0, behavior: 'instant'});
+      await new Promise((r) => setTimeout(r, 250));
+      return JSON.stringify({before, after: document.documentElement.scrollHeight, passes, pendingImages: pending()});
+    })()" 2>/dev/null | tr -d '\n\r')"
+    echo "  ▸ ${label} lazy-layout settle: ${settle_json:-unavailable}"
+    printf '%s\n' "${settle_json:-{}}" > "$OUT_DIR/settle-${label}.json" 2>/dev/null || true
+  }
+
   capture_scroll_positions() {
     # $1 = session, $2 = url, $3 = frames-dir, $4 = freeze sidecar label
     local session="$1" url="$2" frames_dir="$3" label="$4"
@@ -1691,6 +1750,7 @@ print("1" if isinstance(v, dict) and v.get("range") else "0")' 2>/dev/null || ec
     agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | head -1
     freeze_videos "$session" "$label"
     mask_dynamic_selectors "$session" "$label"
+    settle_lazy_layout "$session" "$label"
     local i
     local achieved_y
     for i in $pending; do

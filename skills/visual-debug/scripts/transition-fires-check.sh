@@ -479,7 +479,14 @@ const tfRefusal = (el, seed) => {
   const tag = tfTag(el);
   if (el === seed || el.contains(seed) || seed.contains(el)) return 'on-target-path';
   if (!tfRendered(el)) return 'not-rendered';
-  if (tfUp(el, (n) => tfTag(n) === 'A' && tfHas(n, 'href'))) return 'link';
+  // Modified by IMSsensory (fork): an anchor whose href cannot navigate
+  // (empty, "#", or javascript:) and that carries a disclosure attribute is a
+  // toggle rendered as <a>, not a link (observed: HubSpot mega-menu opener
+  // <a href="javascript:void(0)" aria-haspopup aria-expanded>; the walk
+  // reported no-candidate at every level and the hidden entry failed as dead).
+  // Only an ancestor anchor that really navigates refuses the candidate.
+  const tfNavigates = (n) => { const h = tfAttr(n, 'href').trim().toLowerCase(); return h !== '' && h !== '#' && !h.startsWith('javascript:'); };
+  if (tfUp(el, (n) => tfTag(n) === 'A' && tfHas(n, 'href') && (tfNavigates(n) || !tfIsToggle(n)))) return 'link';
   const type = tfAttr(el, 'type').toLowerCase();
   if (tag === 'BUTTON' && (type === 'submit' || type === 'image' || type === 'reset')) return 'form-submit';
   // A bare <button> inside a <form> defaults to submit.
@@ -1474,6 +1481,13 @@ PY
       # automation locator a frame to converge before calculating the pointer
       # coordinates; an immediate hover can otherwise use the stale pinned box.
       agent-browser --session "$SESSION" wait 250 >/dev/null 2>&1 || true
+      # Modified by IMSsensory (fork): html { scroll-behavior: smooth } keeps
+      # scrolling for hundreds of ms after scrollIntoView returns. A hover
+      # issued meanwhile lands on the pre-scroll box, the page then slides
+      # under the pointer, and the "after" snapshot reads an unhovered target
+      # (observed: hero button, page settled at scrollY=62 one second later).
+      # Wait until scrollY stops moving before computing pointer coordinates.
+      agent-browser --session "$SESSION" eval "(async () => { let last = -1; const t0 = performance.now(); while (performance.now() - t0 < 1500) { await new Promise((r) => setTimeout(r, 80)); if (Math.abs(window.scrollY - last) < 0.5) break; last = window.scrollY; } return String(Math.round(window.scrollY)); })()" >/dev/null 2>&1 || true
       agent-browser --session "$SESSION" hover "$HSEL" >/dev/null 2>&1 || true
       agent-browser --session "$SESSION" hover "[data-tf-hover-target='$HIDX']" >/dev/null 2>&1 || true
       HSNAP_JS="(async () => { $SNAP_JS
