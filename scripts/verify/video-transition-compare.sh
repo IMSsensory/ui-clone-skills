@@ -307,11 +307,6 @@ $(hover_state_snapshot_js)
     const matches = Array.from(document.querySelectorAll(actionSelector));
     const measurementMatches = Array.from(document.querySelectorAll(measureSelector));
     const maxScrollY = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    if (forcedScrollY !== null) {
-      const boundedForcedScrollY = Math.max(0, Math.min(maxScrollY(), forcedScrollY));
-      window.scrollTo(window.scrollX, boundedForcedScrollY);
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    }
     const rendered = (el) => {
       const style = getComputedStyle(el);
       const rect = el.getBoundingClientRect();
@@ -360,6 +355,21 @@ $(hover_state_snapshot_js)
       await new Promise((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(resolve)));
     };
+    // Modified by IMSsensory (fork): the forced scroll reproduces the reference's
+    // measured scroll STATE, so it jumps there instantly and waits for the page
+    // to settle. A plain scrollTo + 350 ms honoured the page's own
+    // html{scroll-behavior:smooth}: an 8000 px glide was still mid-flight, the
+    // candidates were read in motion and the run reported
+    // forced-scroll-state-unavailable although the target renders at rest.
+    // Walk to the bottom first so lazy images lay out the same way they did on
+    // the reference sweep that produced the forced scrollY.
+    if (forcedScrollY !== null) {
+      window.scrollTo({ left: window.scrollX, top: maxScrollY(), behavior: 'instant' });
+      await settle();
+      const boundedForcedScrollY = Math.max(0, Math.min(maxScrollY(), forcedScrollY));
+      window.scrollTo({ left: window.scrollX, top: boundedForcedScrollY, behavior: 'instant' });
+      await settle();
+    }
     const colorAlpha = (color) => {
       const match = String(color || '').match(/rgba?\\(([^)]+)\\)/i);
       if (!match) return 0;

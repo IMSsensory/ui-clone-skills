@@ -566,6 +566,45 @@ print(json.dumps(out))
 PY
 )
 CENSUS_JS="${CENSUS_JS/__DYNAMIC_REGION_SELECTORS_JSON__/$DYNAMIC_REGION_SELECTORS_JSON}"
+# Modified by IMSsensory (fork): walk both pages once before the census so
+# lazy-loaded images below the fold (loading="lazy", no intrinsic size until
+# fetched) have laid out. The reference grows while a visitor scrolls
+# (electrosonic.com: 8962 px at load, 9169 px after one pass); an impl rendered
+# from the post-growth snapshot reports the final height immediately, and the
+# 207 px difference tripped scrollHeight-mismatch although both documents end
+# at the same height. Same settle as video-transition-compare.sh (latka 10),
+# applied identically to both sides; the census is read at the top afterwards.
+LIVE_PARITY_LAZY_SETTLE_JS='(async () => {
+  const range = () => Math.max(document.documentElement.scrollHeight - innerHeight, 0);
+  const before = document.documentElement.scrollHeight;
+  const step = Math.max(400, Math.floor(innerHeight * 0.75));
+  let passes = 0;
+  let last = -1;
+  while (passes < 4 && last !== document.documentElement.scrollHeight) {
+    last = document.documentElement.scrollHeight;
+    for (let y = 0; y <= range(); y += step) {
+      window.scrollTo({top: y, behavior: "instant"});
+      window.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    window.scrollTo({top: range(), behavior: "instant"});
+    await new Promise((r) => setTimeout(r, 200));
+    passes += 1;
+  }
+  const started = performance.now();
+  const pending = () => Array.from(document.images).filter((img) => !img.complete).length;
+  while (pending() > 0 && performance.now() - started < 4000) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  window.scrollTo({top: 0, behavior: "instant"});
+  await new Promise((r) => setTimeout(r, 250));
+  return JSON.stringify({before, after: document.documentElement.scrollHeight, passes, pendingImages: pending()});
+})()'
+for s in "$S_REF" "$S_IMPL"; do
+  _settle="$(agent-browser --session "$s" eval "$LIVE_PARITY_LAZY_SETTLE_JS" 2>/dev/null | tr -d '\n\r')"
+  echo "  ▸ live-parity lazy-layout settle ($s): ${_settle:-unavailable}"
+  printf '%s\n' "${_settle:-{}}" > "$SHOTS/lazy-settle-${s##*-}.json" 2>/dev/null || true
+done
 agent-browser --session "$S_REF" eval "$CENSUS_JS" 2>/dev/null > "$SHOTS/census-ref.raw"
 agent-browser --session "$S_IMPL" eval "$CENSUS_JS" 2>/dev/null > "$SHOTS/census-impl.raw"
 
