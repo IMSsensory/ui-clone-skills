@@ -173,6 +173,45 @@ def _ensure_real_hover(
     return _move_to_probe_center(session, selector_literal, probe)
 
 
+# Modified by IMSsensory (fork): wait for smooth scrolling to settle before
+# the pointer hover lands. html { scroll-behavior: smooth } keeps the page
+# gliding long after scrollIntoView returns, so a fixed SCROLL_WAIT sleep can
+# hand a still-moving element to the real pointer: the box slides out from
+# under the cursor, :hover is lost while :focus (el.focus?.() below) stays, and
+# the computed-style read records the :focus colour instead of the settled
+# :hover one.
+def _wait_scroll_settle(
+    session: str,
+    max_ms: int = 1500,
+    step_ms: int = 100,
+) -> bool:
+    """Poll ``window.scrollY`` until two consecutive reads are equal.
+
+    Bounded by ``max_ms``. Returns True when the offset stopped changing inside
+    the budget, False on timeout or an unreadable probe; the caller treats both
+    as "carry on", because the pre-existing SCROLL_WAIT sleep stays the minimum.
+    """
+    step_ms = max(int(step_ms), 10)
+    steps = max(int(max_ms / step_ms), 1)
+    previous = None
+    for _ in range(steps):
+        probe = _unwrap_ab_json(
+            _ab_eval(
+                session,
+                "(() => JSON.stringify({ y: window.scrollY }))()",
+            ).stdout
+        )
+        try:
+            current = float(probe.get("y"))
+        except (TypeError, ValueError):
+            return False
+        if previous is not None and current == previous:
+            return True
+        previous = current
+        time.sleep(step_ms / 1000)
+    return False
+
+
 def capture_hover_state(
     session: str,
     elements_file: str,
@@ -207,6 +246,10 @@ def capture_hover_state(
             ),
         )
         time.sleep(SCROLL_WAIT)
+        # Modified by IMSsensory (fork): SCROLL_WAIT alone is not enough under
+        # scroll-behavior: smooth, so wait for window.scrollY to stop changing
+        # before the idle screenshot and the pointer hover that follows it.
+        _wait_scroll_settle(session)
 
         idle_path = Path(out_dir) / f"{safe_name}-idle.png"
         subprocess.run(
@@ -237,6 +280,25 @@ def capture_hover_state(
             capture_output=True,
             check=False,
         )
+
+        # Modified by IMSsensory (fork): re-probe :hover immediately before the
+        # computed-style read. A target that drifted out from under the pointer
+        # keeps :focus but loses :hover, so `a:hover, a:focus { color: red }`
+        # beats `.card:hover { color: black }` and the capture stores a colour
+        # the settled hover never shows. One more real hover plus
+        # TRANSITION_WAIT recovers it; the outcome is recorded, never guessed.
+        recheck = _hover_probe(session, selector_literal)
+        if recheck.get("found") and recheck.get("hovered"):
+            hover_recheck = "hovered"
+        else:
+            _ensure_real_hover(session, selector, selector_literal)
+            time.sleep(TRANSITION_WAIT)
+            recheck = _hover_probe(session, selector_literal)
+            hover_recheck = (
+                "rehovered"
+                if recheck.get("found") and recheck.get("hovered")
+                else "lost"
+            )
 
         result = _ab_eval(
             session,
@@ -292,6 +354,9 @@ def capture_hover_state(
                 "name": safe_name,
                 "hoverStyle": hover_style,
                 "hoverVerified": hover_verified,
+                # Modified by IMSsensory (fork): additive diagnostic field,
+                # "hovered" | "rehovered" | "lost".
+                "hoverRecheck": hover_recheck,
                 **(
                     {"captureError": "real pointer did not reach target"}
                     if not hover_verified

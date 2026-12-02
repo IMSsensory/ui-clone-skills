@@ -73,7 +73,28 @@ COMPARE="${UI_CLONE_VMC_COMPARE_SCRIPT:-$PROJECT_ROOT/scripts/verify/video-trans
 # receives an out-dir, not the ref dir.
 # shellcheck source=../../../scripts/verify/lib/position-compare.sh
 . "$PROJECT_ROOT/scripts/verify/lib/position-compare.sh"
-VIDEO_COMPARE_DYNAMIC_SELECTORS="$(dynamic_selectors_from_spec "$REF_DIR/transition-spec.json")"
+# Modified by IMSsensory (fork): the env override is ADDITIVE, not overwritten.
+# This assignment used to replace whatever the caller exported, so the
+# documented VIDEO_COMPARE_DYNAMIC_SELECTORS override could never reach the
+# recorder: a full run with VIDEO_COMPARE_DYNAMIC_SELECTORS="canvas, iframe,
+# .logos" still wrote dynamic-mask-ref.json = [] . The caller's list is now
+# appended after the spec-derived one and joined with "||", the separator that
+# mask_dynamic_selectors in scripts/verify/video-transition-compare.sh splits
+# on, with duplicates and empties dropped. An empty caller value leaves the
+# exported value byte-identical to the spec-only one.
+_CALLER_DYN="${VIDEO_COMPARE_DYNAMIC_SELECTORS:-}"
+_SPEC_DYN="$(dynamic_selectors_from_spec "$REF_DIR/transition-spec.json")"
+VIDEO_COMPARE_DYNAMIC_SELECTORS="$(python3 - "$_SPEC_DYN" "$_CALLER_DYN" <<'DYNSEL'
+import sys
+out = []
+for group in sys.argv[1:]:
+    for sel in group.split("||"):
+        sel = sel.strip()
+        if sel and sel not in out:
+            out.append(sel)
+print("||".join(out))
+DYNSEL
+)"
 export VIDEO_COMPARE_DYNAMIC_SELECTORS
 
 if [ ! -x "$COMPARE" ] && [ ! -f "$COMPARE" ]; then

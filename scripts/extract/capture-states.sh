@@ -638,8 +638,12 @@ EVAL_JS='(async () => {
     const visibleLabels = visibleSnapshot.labels;
     const visibleSet = new Set(visibleLabels);
     let visibleStructureChanged = false;
+    // Modified by IMSsensory (fork): an empty visible-structure set is the
+    // document before first parse (0ms bookend races navigation), not a
+    // loading shell. Taking it as the baseline made the first painted sample
+    // read as a structural replacement on every page. Wait for content.
     if (visibleStructureBaseline === null) {
-      visibleStructureBaseline = visibleSet;
+      if (visibleSet.size > 0) visibleStructureBaseline = visibleSet;
     } else if (
       structureDelta(visibleStructureBaseline, visibleSet) > 0.2 ||
       materialVisualChanged(materialVisualBaseline, visibleSnapshot.materialVisuals)
