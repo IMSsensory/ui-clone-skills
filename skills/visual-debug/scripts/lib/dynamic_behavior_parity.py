@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any, cast
 
 MODE, SESSION, REF_URL, IMPL_URL, REF_DIR_ARG, MEAS_FILE = sys.argv[1:7]
@@ -19,6 +20,17 @@ TIME_KEYWORDS = ("autoplay", "timer", "interval", "carousel", "ticker")
 DEFAULT_DELTA_MS = 4000
 MAX_DELTA_MS = 10000
 PERIOD_TOLERANCE = 0.25
+# Modified by IMSsensory (fork): budget for the empirical cadence estimate
+# used when a region's period is neither curated nor readable from a Swiper
+# instance. The window must hold several rotations, the step must resolve
+# them, and an estimate is kept only when it rests on at least
+# EMPIRICAL_MIN_INTERVALS intervals whose median absolute deviation stays
+# within EMPIRICAL_MAX_SPREAD of the median.
+EMPIRICAL_WINDOW_MS = 12000
+EMPIRICAL_MAX_WINDOW_MS = 20000
+EMPIRICAL_STEP_MS = 250
+EMPIRICAL_MIN_INTERVALS = 3
+EMPIRICAL_MAX_SPREAD = 0.35
 
 
 # ── small helpers ───────────────────────────────────────────────────────────
@@ -236,6 +248,101 @@ def period_js(selector: str) -> str:
     )
 
 
+def period_watch_install_js(selector: str, step_ms: int = EMPIRICAL_STEP_MS) -> str:
+    """Modified by IMSsensory (fork): install an in-page recorder that times
+    stabilized content changes of the region, so a cadence can be measured on a
+    carousel that is not a Swiper instance. The fingerprint is deliberately
+    DISCRETE - text hash, image sources, child count - because transform and
+    opacity move on every animation frame and timing those would report the
+    sampling step as the period. A new value is timed only once it survives to
+    the next sample, which drops one-sample flicker and the duplicate mutations
+    a single change produces."""
+    sel = json.dumps(selector)
+    return (
+        "(() => { try {"
+        "  var sel = " + sel + ";"
+        "  var el = document.querySelector(sel);"
+        "  if (!el) return JSON.stringify({installed:false, reason:'absent'});"
+        "  var fp = function(){"
+        "    var text = (el.textContent||'').replace(/\\s+/g,' ').trim();"
+        "    var h = 0; for (var i=0;i<text.length;i++){ h = ((h<<5)-h + text.charCodeAt(i))|0; }"
+        "    var nodes = el.querySelectorAll"
+        "      ? Array.prototype.slice.call(el.querySelectorAll('img,source,video'),0,24) : [];"
+        "    var src = nodes.map(function(m){"
+        "      return (m.currentSrc||m.getAttribute('src')||'') + '|' + (m.getAttribute('srcset')||'');"
+        "    }).join(';');"
+        "    return String(h) + '#' + el.children.length + '#' + src;"
+        "  };"
+        "  var prev = window.__dbpPeriodWatch;"
+        "  if (prev && prev.timer) clearInterval(prev.timer);"
+        "  var state = { step: " + str(int(step_ms)) + ", startedAt: Date.now(), samples: 0,"
+        "    times: [], last: fp(), candidate: null, candidateAt: null };"
+        "  state.timer = setInterval(function(){"
+        "    try {"
+        "      var cur = fp();"
+        "      state.samples++;"
+        "      var now = Date.now() - state.startedAt;"
+        "      if (cur === state.last) { state.candidate = null; state.candidateAt = null; return; }"
+        "      if (state.candidate === cur) {"
+        "        state.times.push(state.candidateAt); state.last = cur;"
+        "        state.candidate = null; state.candidateAt = null; return;"
+        "      }"
+        "      state.candidate = cur; state.candidateAt = now;"
+        "    } catch (e) { /* a bad sample must not stop the recorder */ }"
+        "  }, state.step);"
+        "  window.__dbpPeriodWatch = state;"
+        "  return JSON.stringify({installed:true, stepMs: state.step});"
+        "} catch(e){ return JSON.stringify({installed:false, reason:String(e)}); } })()"
+    )
+
+
+def period_watch_read_js() -> str:
+    """Modified by IMSsensory (fork): stop the recorder and hand back the raw
+    change times. The period itself is computed in Python so it can be unit
+    tested without a browser."""
+    return (
+        "(() => { try {"
+        "  var s = window.__dbpPeriodWatch;"
+        "  if (!s) return JSON.stringify({installed:false});"
+        "  if (s.timer) clearInterval(s.timer);"
+        "  delete window.__dbpPeriodWatch;"
+        "  return JSON.stringify({installed:true, times: s.times, samples: s.samples,"
+        "    stepMs: s.step, windowMs: Date.now() - s.startedAt});"
+        "} catch(e){ return JSON.stringify({installed:false, reason:String(e)}); } })()"
+    )
+
+
+def empirical_period(
+    times: Any, step_ms: int = EMPIRICAL_STEP_MS
+) -> tuple[float | None, dict[str, Any]]:
+    """Modified by IMSsensory (fork): median interval between stabilized
+    changes, or None when the series cannot carry a trustworthy estimate (too
+    few intervals, a median at the sampling step, or intervals too irregular
+    to be one cadence). Returns (periodMs, evidence); a None period must stay
+    out of the cadence comparison rather than turn into a green result."""
+    ts = sorted(
+        float(t)
+        for t in (times or [])
+        if isinstance(t, int | float) and not isinstance(t, bool)
+    )
+    gaps = [b - a for a, b in zip(ts, ts[1:]) if b - a > 0]
+    evidence: dict[str, Any] = {"intervals": len(gaps), "stepMs": int(step_ms)}
+    if len(gaps) < EMPIRICAL_MIN_INTERVALS:
+        evidence["rejected"] = f"fewer than {EMPIRICAL_MIN_INTERVALS} intervals"
+        return None, evidence
+    mid = float(median(gaps))
+    evidence["medianMs"] = round(mid, 1)
+    if mid <= step_ms * 1.5:
+        evidence["rejected"] = "median interval is at the sampling step"
+        return None, evidence
+    spread = float(median([abs(g - mid) for g in gaps])) / mid
+    evidence["spreadRel"] = round(spread, 3)
+    if spread > EMPIRICAL_MAX_SPREAD:
+        evidence["rejected"] = "intervals too irregular for one cadence"
+        return None, evidence
+    return mid, evidence
+
+
 def presence_js(selector: str) -> str:
     """Report whether the selector exists; scroll it (or the page) so a
     viewport-triggered lazy mount gets a chance to attach before we retry."""
@@ -315,8 +422,60 @@ def collect(
         _, impl_present_pf = ensure_present(impl_s, sel)
         rp, _ = do_eval(ref_s, period_js(sel))
         ip, _ = do_eval(impl_s, period_js(sel))
-        ref_period = as_num(reg.get("periodMs")) or as_num((rp or {}).get("periodMs"))
-        impl_period = as_num((ip or {}).get("periodMs"))
+        ref_declared = as_num(reg.get("periodMs"))
+        ref_swiper = as_num((rp or {}).get("periodMs"))
+        impl_swiper = as_num((ip or {}).get("periodMs"))
+        ref_period = ref_declared or ref_swiper
+        ref_source = "declared" if ref_declared else ("swiper" if ref_swiper else None)
+        impl_period = impl_swiper
+        impl_source = "swiper" if impl_swiper else None
+        # Modified by IMSsensory (fork): a region whose cadence is neither
+        # curated nor exposed by a Swiper instance left the impl period
+        # undetectable, so the cadence check was either skipped outright or,
+        # whenever the ref happened to be a Swiper, failed closed as
+        # period-unverified. Measure the missing side instead: the same
+        # fingerprint and step on both sides inside one shared window, so the
+        # two periods remain comparable.
+        pending = [
+            (side, sess)
+            for side, sess, known in (
+                ("ref", ref_s, ref_period),
+                ("impl", impl_s, impl_period),
+            )
+            if not known
+        ]
+        if pending:
+            installed = []
+            for side, sess in pending:
+                res, pf = do_eval(sess, period_watch_install_js(sel))
+                if not pf and isinstance(res, dict) and res.get("installed"):
+                    installed.append((side, sess))
+            # Modified by IMSsensory (fork): when one side's period is already
+            # known, stretch the window so it holds about five rotations of it.
+            # A cadence slower than the window stays unmeasurable, which fails
+            # closed as period-unverified instead of passing.
+            known = ref_period or impl_period
+            window_ms = EMPIRICAL_WINDOW_MS
+            if known:
+                window_ms = int(min(EMPIRICAL_MAX_WINDOW_MS, max(window_ms, 5 * known)))
+            if installed:
+                time.sleep(window_ms / 1000.0)
+            for side, sess in installed:
+                res, pf = do_eval(sess, period_watch_read_js())
+                if pf or not isinstance(res, dict) or not res.get("installed"):
+                    continue
+                measured, evidence = empirical_period(
+                    res.get("times"), int(res.get("stepMs") or EMPIRICAL_STEP_MS)
+                )
+                evidence["windowMs"] = res.get("windowMs")
+                evidence["samples"] = res.get("samples")
+                reg.setdefault("periodEvidence", {})[side] = evidence
+                if not measured:
+                    continue
+                if side == "ref":
+                    ref_period, ref_source = measured, "empirical"
+                else:
+                    impl_period, impl_source = measured, "empirical"
         period = ref_period or as_num(reg.get("periodMs"))
         delta = min(2 * period, MAX_DELTA_MS) if period else DEFAULT_DELTA_MS
 
@@ -329,6 +488,10 @@ def collect(
         reg["deltaMs"] = delta
         reg["refPeriodMs"] = ref_period
         reg["implPeriodMs"] = impl_period
+        # Modified by IMSsensory (fork): name the origin of each period so a
+        # cadence verdict can be read without guessing which probe produced it.
+        reg["refPeriodSource"] = ref_source
+        reg["implPeriodSource"] = impl_source
         # A command-level fingerprint-probe failure on either sample is an infra
         # failure, not a measurement limitation: mark the side probeFailed so the
         # run escalates to status=error (never a green pass).
@@ -466,6 +629,14 @@ def judge(regions: list[dict[str, Any]], source: str) -> int:
             row["refPeriodMs"] = reg.get("refPeriodMs")
         if as_num(reg.get("implPeriodMs")) is not None:
             row["implPeriodMs"] = reg.get("implPeriodMs")
+        # Modified by IMSsensory (fork): declared, swiper or empirical - plus
+        # the interval count and spread the empirical estimate rests on.
+        for side in ("ref", "impl"):
+            src_key = f"{side}PeriodSource"
+            if reg.get(src_key) and as_num(reg.get(f"{side}PeriodMs")) is not None:
+                row[src_key] = reg[src_key]
+        if isinstance(reg.get("periodEvidence"), dict) and reg["periodEvidence"]:
+            row["periodEvidence"] = reg["periodEvidence"]
         if reg.get("label"):
             row["label"] = reg["label"]
         if reg.get("curated"):

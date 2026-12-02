@@ -539,6 +539,8 @@ except Exception:
     positional="${env_spec##* -- }"
   fi
   echo -e "▶ $cid"
+  # Modified by IMSsensory (fork): per-row wall-clock for sweep profiling.
+  _row_started_at=$(date +%s.%N)
   # Per-row timeout override (Task B / review F3): a multi-pass row (e.g. the
   # frozen section-compare wrapper) carries ROW_TIMEOUT_SEC in its ENV: prefix so
   # it gets its own budget instead of the shared single-check 180s.
@@ -629,6 +631,8 @@ except Exception:
       rc=$?
     fi
   fi
+  # Modified by IMSsensory (fork): duration line, one per row, parsed by profiling.
+  echo "  ⏱ $cid: $(awk -v a="$_row_started_at" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')s rc=$rc"
   if [ "$rc" -eq 124 ]; then
     echo "  → check timed out after ${row_timeout}s (row budget; see RUN_REQUIRED_CHECK_TIMEOUT_SEC / RUN_REQUIRED_HEAVY_TIMEOUT_SEC / RUN_REQUIRED_HOVER_TIMEOUT_SEC / ROW_TIMEOUT_SEC)" >&2
   fi

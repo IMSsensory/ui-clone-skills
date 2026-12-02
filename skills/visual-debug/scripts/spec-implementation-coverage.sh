@@ -372,9 +372,37 @@ function entryNeedles(entry) {
   return [...new Set(needles.filter(Boolean))];
 }
 
+// Modified by IMSsensory (fork): the bare-tag JSX needles ("<a ", "<a>") that
+// selectorNeedles adds for a bare tag selector are two or three characters of
+// markup, so a file that merely MENTIONS the tag in a comment counted as
+// implementation evidence. Strip comments before testing those needles only;
+// every other needle keeps the author's raw-text match.
+const jsxTagNeedleRe = /^<[a-zA-Z][a-zA-Z0-9-]*[ >]$/;
+const commentFreeTextCache = new Map();
+function stripSourceComments(text) {
+  return text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\/])\/\/[^\n]*/g, '$1');
+}
+function commentFreeText(record) {
+  const text = record && typeof record.text === 'string' ? record.text : '';
+  const key = record && record.file ? record.file : text;
+  let cached = commentFreeTextCache.get(key);
+  if (cached === undefined) {
+    cached = stripSourceComments(text);
+    commentFreeTextCache.set(key, cached);
+  }
+  return cached;
+}
+
 function matchedFiles(entry) {
   const needles = entryNeedles(entry);
-  const matchesNeedle = ({ text }) => needles.some((needle) => text.includes(needle));
+  const matchesNeedle = (record) => needles.some((needle) => (
+    jsxTagNeedleRe.test(needle)
+      ? commentFreeText(record).includes(needle)
+      : String(record && record.text ? record.text : '').includes(needle)
+  ));
   const direct = files.filter(matchesNeedle);
   const domMatches = direct.filter(({ file, text }) => !isStyleFile(file) && sourceLooksLikeDom(text));
   const key = `${entry.id} ${entry.type} ${entry.trigger}`;

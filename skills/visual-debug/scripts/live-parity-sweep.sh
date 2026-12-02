@@ -504,7 +504,31 @@ CENSUS_JS='(async () => {
     // paints, which showed up as a one-sided parity finding.
     const contentTrimmed = content.trim();
     if (contentTrimmed === "none" || contentTrimmed === "normal") return false;
-    const hasPaint = bg !== "none" || !["none", "normal", "\"\"", "''", ""].includes(content);
+    // Modified by IMSsensory (fork): background-color and a visible border are
+    // paint channels too. hasPaint read backgroundImage only, so a pseudo with
+    // content:"", positive dimensions and a solid background-color (the usual
+    // CSS underline/bar/divider) counted as inactive and the census lost it.
+    // A fully transparent color paints nothing and stays inactive.
+    const paintedColor = (value) => {
+      const v = String(value || "").trim();
+      if (!v || v === "transparent" || v === "none") return false;
+      const m = v.match(/^rgba?\(([^)]*)\)$/);
+      if (m) {
+        const parts = m[1].split(/[,/\s]+/).filter(Boolean);
+        if (parts.length >= 4 && parseFloat(parts[3]) <= 0.01) return false;
+      }
+      return true;
+    };
+    const paintedBorder = ["Top", "Right", "Bottom", "Left"].some((side) => {
+      const style = String(ps["border" + side + "Style"] || "none");
+      if (style === "none" || style === "hidden") return false;
+      if (!(parseFloat(ps["border" + side + "Width"] || "0") > 0)) return false;
+      return paintedColor(ps["border" + side + "Color"]);
+    });
+    const hasPaint = bg !== "none"
+      || paintedColor(ps.backgroundColor)
+      || paintedBorder
+      || !["none", "normal", "\"\"", "''", ""].includes(content);
     return display !== "none" && opacity > 0.01 && hasPaint && rect.width > 0 && rect.height > 0;
   };
   const activeSyntheticPseudo = (el) => {

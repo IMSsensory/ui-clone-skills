@@ -283,14 +283,19 @@
       position === "fixed" ||
       (position === "absolute" && (Number.isFinite(z) ? z : 0) >= 10);
     if (!overlayish) return null;
-    // Modified by IMSsensory (fork): a fixed container that paints nothing
-    // itself (transparent background, no border, no shadow, no own text) and
-    // whose descendants are all hidden or transparent is an anchor reserved
-    // for later content (observed: HubSpot web-interactives top anchor, a
-    // 1440x900 fixed z-index:9999 box whose only child is opacity:0). It
-    // covers the viewport without showing anything, so it cannot be a splash;
-    // treating it as one reports a never-exiting overlay on a page that
-    // paints no overlay at all. Checked identically on both sides.
+    // Modified by IMSsensory (fork): an overlay candidate (fixed, or absolute
+    // with z-index >= 10 - the same set the overlayish test above admits)
+    // that paints nothing itself (transparent background, no border, no
+    // shadow, no own text) and whose descendants are all hidden or
+    // transparent is an anchor reserved for later content (observed: HubSpot
+    // web-interactives top anchor, a 1440x900 fixed z-index:9999 box whose
+    // only child is opacity:0). It covers the viewport without showing
+    // anything, so it cannot be a splash; treating it as one reports a
+    // never-exiting overlay on a page that paints no overlay at all. The
+    // rule deliberately covers the absolute branch too: an empty absolute
+    // z-index 11 box is as unpaintable as an empty fixed one, and a filter
+    // narrower than the candidate set it guards would be asymmetric.
+    // Checked identically on both sides.
     if (!paintsSelf(el, style) && !hasVisibleDescendant(el, 0)) return null;
     var pageSurfaceAncestor = el.closest ? el.closest("main,section,article,[role='main']") : null;
     // A fixed, base-layer child of a semantic page region is commonly a hero

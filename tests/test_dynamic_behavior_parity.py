@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -583,3 +584,131 @@ def test_mixed_curated_unverified_with_spec_missing_is_error(tmp_path: Path) -> 
     assert artifact["status"] == "error", artifact
     assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
     assert artifact["unverifiedCurated"] == 1
+
+
+# Modified by IMSsensory (fork): the cadence of a region that is neither
+# curated nor a Swiper instance is measured empirically. These tests cover the
+# estimator and the reporting around it.
+def _helper_ns() -> dict:
+    """The helper is a script: it unpacks sys.argv at import time and ends in
+    sys.exit(main()). Load its functions without that driver."""
+    source = HELPER.read_text(encoding="utf-8").replace(
+        "sys.exit(main())", "pass  # driver dropped under test", 1
+    )
+    namespace: dict = {"__name__": "dbp_under_test", "__file__": str(HELPER)}
+    saved = sys.argv
+    sys.argv = ["dbp", "judge", "", "", "", str(HELPER.parent), ""]
+    try:
+        exec(compile(source, str(HELPER), "exec"), namespace)
+    finally:
+        sys.argv = saved
+    return namespace
+
+
+def test_empirical_period_median_of_stabilized_changes() -> None:
+    ns = _helper_ns()
+    # change times a 2250ms rotation produces inside a 12s window
+    period, evidence = ns["empirical_period"]([2250, 4500, 6750, 9000, 11250])
+    assert period == 2250
+    assert evidence["intervals"] == 4
+    assert evidence["spreadRel"] == 0
+    assert "rejected" not in evidence
+
+
+def test_empirical_period_tolerates_sampling_jitter() -> None:
+    ns = _helper_ns()
+    period, evidence = ns["empirical_period"]([2250, 4250, 6750, 8750, 11250])
+    assert period is not None
+    assert 2000 <= period <= 2500
+    assert evidence["intervals"] == 4
+
+
+def test_empirical_period_rejects_too_few_intervals() -> None:
+    ns = _helper_ns()
+    period, evidence = ns["empirical_period"]([2250, 4500])
+    assert period is None
+    assert "intervals" in evidence["rejected"]
+
+
+def test_empirical_period_rejects_median_at_the_sampling_step() -> None:
+    """Every sample differing is an animation, not a rotation."""
+    ns = _helper_ns()
+    period, evidence = ns["empirical_period"]([250, 500, 750, 1000, 1250])
+    assert period is None
+    assert "sampling step" in evidence["rejected"]
+
+
+def test_empirical_period_rejects_irregular_series() -> None:
+    ns = _helper_ns()
+    period, evidence = ns["empirical_period"]([0, 300, 4000, 4200, 9000])
+    assert period is None
+    assert "irregular" in evidence["rejected"]
+
+
+def test_empirical_period_ignores_non_numeric_and_boolean_times() -> None:
+    ns = _helper_ns()
+    period, _ = ns["empirical_period"]([2250, True, "4500", None, 4500, 6750, 9000])
+    assert period == 2250
+
+
+def test_period_watch_probe_uses_a_discrete_fingerprint() -> None:
+    """transform and opacity move on every animation frame: timing those would
+    report the sampling step as the period, so the recorder must not read
+    them."""
+    helper = HELPER.read_text(encoding="utf-8")
+    body = re.search(
+        r"def period_watch_install_js\(.*?\n    return \(\n(?P<body>.*?)"
+        r"(?=\n\ndef period_watch_read_js)",
+        helper,
+        flags=re.DOTALL,
+    )
+    assert body is not None
+    watch = body.group("body")
+    assert "transform" not in watch
+    assert "opacity" not in watch
+    assert "getBoundingClientRect" not in watch
+    assert "currentSrc" in watch
+    assert "el.children.length" in watch
+    # a value is timed only once it survives to the next sample
+    assert "state.candidate === cur" in watch
+    assert "setInterval" in watch
+
+
+def test_period_watch_read_stops_the_recorder() -> None:
+    ns = _helper_ns()
+    read_js = ns["period_watch_read_js"]()
+    assert "clearInterval" in read_js
+    assert "delete window.__dbpPeriodWatch" in read_js
+    assert "times: s.times" in read_js
+
+
+def test_empirical_period_source_reaches_the_artifact_rows(tmp_path: Path) -> None:
+    reg = _region(".logos", True, True, refPeriodMs=2250, implPeriodMs=2300)
+    reg["refPeriodSource"] = "swiper"
+    reg["implPeriodSource"] = "empirical"
+    reg["periodEvidence"] = {"impl": {"intervals": 4, "medianMs": 2300, "spreadRel": 0.0}}
+    proc = _judge(tmp_path, {"regions": [reg]})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    row = _artifact(tmp_path)["regions"][0]
+    assert row["verdict"] == "behavior-match"
+    assert row["refPeriodSource"] == "swiper"
+    assert row["implPeriodSource"] == "empirical"
+    assert row["periodEvidence"]["impl"]["intervals"] == 4
+
+
+def test_unmeasurable_empirical_period_keeps_cadence_out_of_the_verdict(
+    tmp_path: Path,
+) -> None:
+    """No trustworthy period on either side: the region keeps plain
+    behavior-match, and the rejected estimate is still reported."""
+    reg = _region(".logos", True, True)
+    reg["periodEvidence"] = {
+        "ref": {"intervals": 1, "rejected": "fewer than 3 intervals"},
+        "impl": {"intervals": 0, "rejected": "fewer than 3 intervals"},
+    }
+    proc = _judge(tmp_path, {"regions": [reg]})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    row = _artifact(tmp_path)["regions"][0]
+    assert row["verdict"] == "behavior-match"
+    assert "refPeriodMs" not in row
+    assert row["periodEvidence"]["ref"]["rejected"].startswith("fewer than")

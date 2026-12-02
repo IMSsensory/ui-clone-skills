@@ -1918,6 +1918,24 @@ def _check_verification_plan(self: Gate) -> list[CheckResult]:
                 out.append(CheckResult(label, "fail", msg, fix=fix))
             continue
 
+        # Modified by IMSsensory (fork): breakpoint-collision is list-only.
+        # The branch above judges the genuine array schema, but it did not
+        # REQUIRE an array: `{}` skipped it, satisfied the object test below,
+        # carried no `status`, and — because this check id is not in
+        # STATUS_REQUIRED — passed as "artifact present, no status field". An
+        # object or scalar here is not the producer's artifact; fail closed.
+        if check_id == "breakpoint-collision":
+            out.append(
+                _resolved_issue(
+                    f"{check_id} — {produces} parsed to "
+                    f"{type(data).__name__}, but ui_clone/gates/boundary.py "
+                    "writes a JSON ARRAY ([] = no collision, one row per "
+                    "colliding breakpoint otherwise). A non-array artifact is "
+                    "not collision evidence. Re-run the producing script."
+                )
+            )
+            continue
+
         if json_artifact and not isinstance(data, dict):
             out.append(
                 _resolved_issue(

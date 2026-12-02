@@ -466,6 +466,17 @@ const tfDescendants = (root, out) => {
   return out;
 };
 const tfIsToggle = (el) => tfTag(el) === 'SUMMARY' || tfHas(el, 'aria-expanded') || tfHas(el, 'aria-haspopup');
+// Modified by IMSsensory (fork): one shared non-navigating-toggle-anchor
+// predicate. The refusal walk (an ancestor <a> makes a candidate a "link")
+// and the nav guards (such an <a> keeps click propagation) must answer the
+// same question; measured apart they agreed on 7 of 12 anchor cases, the 5
+// disagreements all being href="#"/javascript: anchors carrying
+// aria-controls, data-toggle or data-bs-toggle. An <a> that cannot navigate
+// (href empty, "#", javascript:) and carries a disclosure attribute is a
+// toggle drawn as <a>, in both places.
+const tfAnchorNavigates = (n) => { const h = tfAttr(n, 'href').trim().toLowerCase(); return h !== '' && h !== '#' && !h.startsWith('javascript:'); };
+const tfIsToggleAnchor = (n) => tfTag(n) === 'A' && tfHas(n, 'href') && !tfAnchorNavigates(n)
+  && (tfIsToggle(n) || tfHas(n, 'aria-controls') || tfHas(n, 'data-toggle') || tfHas(n, 'data-bs-toggle'));
 const tfIsControl = (el) => tfIsToggle(el) || tfTag(el) === 'BUTTON' || tfAttr(el, 'role').toLowerCase() === 'button';
 // Controls whose activation is not a reversible open: steppers, dismissers,
 // media, commerce and auth actions, content loaders, and dialog openers.
@@ -485,8 +496,8 @@ const tfRefusal = (el, seed) => {
   // <a href="javascript:void(0)" aria-haspopup aria-expanded>; the walk
   // reported no-candidate at every level and the hidden entry failed as dead).
   // Only an ancestor anchor that really navigates refuses the candidate.
-  const tfNavigates = (n) => { const h = tfAttr(n, 'href').trim().toLowerCase(); return h !== '' && h !== '#' && !h.startsWith('javascript:'); };
-  if (tfUp(el, (n) => tfTag(n) === 'A' && tfHas(n, 'href') && (tfNavigates(n) || !tfIsToggle(n)))) return 'link';
+  // Only an ancestor anchor that is not a toggle anchor refuses the candidate.
+  if (tfUp(el, (n) => tfTag(n) === 'A' && tfHas(n, 'href') && !tfIsToggleAnchor(n))) return 'link';
   const type = tfAttr(el, 'type').toLowerCase();
   if (tag === 'BUTTON' && (type === 'submit' || type === 'image' || type === 'reset')) return 'form-submit';
   // A bare <button> inside a <form> defaults to submit.
@@ -642,15 +653,13 @@ const tfWithNavGuards = async (fn) => {
   // capture phase stopped the click before it reached the listener on the
   // parent li.menu__item--mega, so the mega-menu never opened and the entry
   // failed as dead. Such an anchor now gets preventDefault() only; every
-  // anchor that really navigates keeps both guards. tfNavigates is local to
-  // tfRefusal, so its predicate is replicated here verbatim.
-  const lbNavigates = (n) => { const h = tfAttr(n, 'href').trim().toLowerCase(); return h !== '' && h !== '#' && !h.startsWith('javascript:'); };
-  const lbToggleAnchor = (n) => !lbNavigates(n) && (tfIsToggle(n) || tfHas(n, 'aria-controls') || tfHas(n, 'data-toggle') || tfHas(n, 'data-bs-toggle'));
+  // anchor that really navigates keeps both guards. The predicate is the
+  // shared tfIsToggleAnchor, so this guard and tfRefusal cannot drift apart.
   const blockDefaultOnly = (ev) => { state.blocked += 1; ev.preventDefault(); };
   const linkBlock = (ev) => {
     const anchor = tfUp(ev.target, (n) => tfTag(n) === 'A' && tfHas(n, 'href'));
     if (!anchor) return;
-    if (lbToggleAnchor(anchor)) { blockDefaultOnly(ev); return; }
+    if (tfIsToggleAnchor(anchor)) { blockDefaultOnly(ev); return; }
     block(ev);
   };
   const saved = {};
@@ -1501,7 +1510,7 @@ PY
       # under the pointer, and the "after" snapshot reads an unhovered target
       # (observed: hero button, page settled at scrollY=62 one second later).
       # Wait until scrollY stops moving before computing pointer coordinates.
-      agent-browser --session "$SESSION" eval "(async () => { let last = -1; const t0 = performance.now(); while (performance.now() - t0 < 1500) { await new Promise((r) => setTimeout(r, 80)); if (Math.abs(window.scrollY - last) < 0.5) break; last = window.scrollY; } return String(Math.round(window.scrollY)); })()" >/dev/null 2>&1 || true
+      agent-browser --session "$SESSION" eval "(async () => { let last = window.scrollY; /* Modified by IMSsensory (fork): seeded with the current offset, not -1, so a motionless page settles in one 80 ms sample instead of two. */ const t0 = performance.now(); while (performance.now() - t0 < 1500) { await new Promise((r) => setTimeout(r, 80)); if (Math.abs(window.scrollY - last) < 0.5) break; last = window.scrollY; } return String(Math.round(window.scrollY)); })()" >/dev/null 2>&1 || true
       agent-browser --session "$SESSION" hover "$HSEL" >/dev/null 2>&1 || true
       agent-browser --session "$SESSION" hover "[data-tf-hover-target='$HIDX']" >/dev/null 2>&1 || true
       HSNAP_JS="(async () => { $SNAP_JS

@@ -175,6 +175,16 @@ for ordinal, row in enumerate(sections):
     except (TypeError, ValueError):
         section_index_i = ordinal
     section_id = row.get("id", row.get("sectionId", row.get("name")))
+    # Modified by IMSsensory (fork): the uncovered fallback belongs to an overlay
+    # that owns NO media, so the row must carry what the capture declared about
+    # its media. Without these two fields owner_outside_section_map could only
+    # test `position` and redirected media-owning fixed/sticky sections too.
+    media_count = first_number(row, ("visibleMediaCount",))
+    media_declared = ("hasVisibleMedia" in row) or ("visibleMediaCount" in row)
+    if row.get("hasVisibleMedia") is not None:
+        has_media = bool(row.get("hasVisibleMedia"))
+    else:
+        has_media = bool(media_count and media_count > 0)
     section_rows.append({
         "index": section_index_i,
         "top": top_i,
@@ -182,6 +192,8 @@ for ordinal, row in enumerate(sections):
         "id": section_id,
         "position": str(row.get("position") or "").strip().lower(),
         "ordinal": ordinal,
+        "media_declared": media_declared,
+        "has_visible_media": has_media,
     })
     for value in (
         section_id,
@@ -342,6 +354,12 @@ UNCOVERED_OWNER = -1
 def owner_outside_section_map(entry: dict[str, Any], index: int) -> bool:
     row = next((r for r in section_rows if r["index"] == index), None)
     if row is None or row["position"] not in {"fixed", "sticky"}:
+        return False
+    # Modified by IMSsensory (fork): an overlay that owns media is a real owner.
+    # Only redirect to the uncovered components when the section map positively
+    # declares the overlay media-less; a capture that predates the field keeps
+    # the earlier fallback behavior rather than silently losing it.
+    if row.get("media_declared") and row.get("has_visible_media"):
         return False
     owner_keys = [
         normalize_name(entry.get(key))
@@ -809,6 +827,30 @@ for entry in visible:
         # Modified by IMSsensory (fork): owner outside section-map.
         files = sorted(uncovered_component_files())
         uncovered_owner_checked += 1
+        # Modified by IMSsensory (fork): fail-closed on the uncovered fallback.
+        # An impl carrying no _Uncovered* component at all left `files` empty,
+        # which fell into the generic `skipped` branch below and turned a
+        # genuine missing placement into a silent skip. No evidence anywhere is
+        # a missing placement, not an inapplicable check.
+        if not files:
+            uncovered_needles = asset_needles(src)
+            if uncovered_needles:
+                checked += 1
+                missing.append(
+                    {
+                        "src": src,
+                        "sectionIndex": section_index,
+                        "componentFile": [],
+                        "missingComponentFiles": [],
+                        "needles": uncovered_needles,
+                        "reason": (
+                            "asset owner is outside section-map.json and impl/src "
+                            "carries no _Uncovered* component to judge the "
+                            "placement against"
+                        ),
+                    }
+                )
+                continue
     else:
         files = sorted(component_files_by_index.get(section_index) or [])
     if not files:

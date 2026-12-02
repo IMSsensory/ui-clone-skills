@@ -123,6 +123,10 @@ EVAL_JS='(async () => {
   let visibleStructureBaseline = null;
   let materialVisualBaseline = null;
   let visibleStructureEpoch = 0;
+  // Modified by IMSsensory (fork): sample counter so the empty-baseline
+  // exception can be bounded to the 0ms bookend instead of every leading
+  // empty sample.
+  let visibleStructureSamples = 0;
 
   const cssEscape = (value) => {
     const raw = String(value || "");
@@ -642,8 +646,18 @@ EVAL_JS='(async () => {
     // document before first parse (0ms bookend races navigation), not a
     // loading shell. Taking it as the baseline made the first painted sample
     // read as a structural replacement on every page. Wait for content.
+    // Modified by IMSsensory (fork): that exception is bounded to the
+    // pre-parse prelude - sample index 0 and samples taken while
+    // document.readyState is still "loading". Skipping every leading empty
+    // sample regardless of its time hid a real structural splash: a shell
+    // with no material visible structure at 1000ms, replaced at 1100ms, put
+    // the baseline on the replacement and reported no shift at all.
     if (visibleStructureBaseline === null) {
-      if (visibleSet.size > 0) visibleStructureBaseline = visibleSet;
+      const preParsePrelude =
+        visibleStructureSamples === 0 || document.readyState === "loading";
+      if (visibleSet.size > 0 || !preParsePrelude) {
+        visibleStructureBaseline = visibleSet;
+      }
     } else if (
       structureDelta(visibleStructureBaseline, visibleSet) > 0.2 ||
       materialVisualChanged(materialVisualBaseline, visibleSnapshot.materialVisuals)
@@ -652,6 +666,7 @@ EVAL_JS='(async () => {
       visibleStructureEpoch++;
       visibleStructureBaseline = visibleSet;
     }
+    visibleStructureSamples++;
     materialVisualBaseline = visibleSnapshot.materialVisuals;
     const composite = [
       html.className || "",

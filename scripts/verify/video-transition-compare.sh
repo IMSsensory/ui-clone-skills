@@ -155,6 +155,7 @@ esac
 TARGET_MEASURE_SELECTOR="${VIDEO_COMPARE_AFFECTED_SELECTOR:-$TARGET_ROI_SELECTOR}"
 TARGET_ROI_FORCED_MATCH_INDEX=""
 TARGET_ROI_FORCED_SCROLL_Y=""
+TARGET_ROI_FORCED_MEASUREMENT_INDEX=""
 # Comparison output directories may be reused by bounded retry callers. Remove
 # only generated per-run sidecars and target-delta directories before the new
 # verdict so a prior AA rescue cannot leak into this comparison.
@@ -291,11 +292,18 @@ capture_target_roi() {
   fi
   local forced_match_index="${5:-}"
   local forced_scroll_y="${6:-}"
+  # Modified by IMSsensory (fork): the reference's measurement match index, so
+  # the forced selection can be anchored on the measured element instead of on
+  # the action-selector index, which shifts when the two pages hold a
+  # different number of action matches.
+  local forced_measurement_index="${7:-}"
   local selector_json measure_selector_json forced_match_index_json forced_scroll_y_json
+  local forced_measurement_index_json
   selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$selector")
   measure_selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$measure_selector")
   forced_match_index_json=$(python3 -c 'import json,sys; value=sys.argv[1]; print("null" if value == "" else json.dumps(int(value)))' "$forced_match_index")
   forced_scroll_y_json=$(python3 -c 'import json,sys; value=sys.argv[1]; print("null" if value == "" else json.dumps(float(value)))' "$forced_scroll_y")
+  forced_measurement_index_json=$(python3 -c 'import json,sys; value=sys.argv[1]; print("null" if value == "" else json.dumps(int(value)))' "$forced_measurement_index")
   agent-browser --session "$session" mouse move -100 -100 >/dev/null 2>&1 || true
   sleep 0.25
   agent-browser --session "$session" eval "(async () => {
@@ -304,6 +312,7 @@ $(hover_state_snapshot_js)
     const measureSelector = $measure_selector_json || actionSelector;
     const forcedMatchIndex = $forced_match_index_json;
     const forcedScrollY = $forced_scroll_y_json;
+    const forcedMeasurementMatchIndex = $forced_measurement_index_json;
     const matches = Array.from(document.querySelectorAll(actionSelector));
     const measurementMatches = Array.from(document.querySelectorAll(measureSelector));
     const maxScrollY = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -366,8 +375,25 @@ $(hover_state_snapshot_js)
     if (forcedScrollY !== null) {
       window.scrollTo({ left: window.scrollX, top: maxScrollY(), behavior: 'instant' });
       await settle();
+      // Modified by IMSsensory (fork): wait for every image to finish, the same
+      // wait settle_lazy_layout performs, before any candidate rect is read. A
+      // footer whose images are still loading moves under the candidate list.
+      const pendingImages = () => Array.from(document.images).filter((img) => !img.complete).length;
+      for (const img of Array.from(document.images)) {
+        if (img.loading === 'lazy') img.loading = 'eager';
+      }
+      const imagesStartedAt = performance.now();
+      while (pendingImages() > 0 && performance.now() - imagesStartedAt < 4000) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
       const boundedForcedScrollY = Math.max(0, Math.min(maxScrollY(), forcedScrollY));
-      window.scrollTo({ left: window.scrollX, top: boundedForcedScrollY, behavior: 'instant' });
+      // Modified by IMSsensory (fork): keep the author's two-argument scrollTo (the
+      // repository test asserts that exact call) and make it instant by pinning
+      // scroll-behavior:auto on the root for the duration of the jump.
+      const forcedRootScrollBehavior = document.documentElement.style.scrollBehavior;
+      document.documentElement.style.scrollBehavior = 'auto';
+      window.scrollTo(window.scrollX, boundedForcedScrollY);
+      document.documentElement.style.scrollBehavior = forcedRootScrollBehavior;
       await settle();
     }
     const colorAlpha = (color) => {
@@ -461,8 +487,48 @@ $(hover_state_snapshot_js)
     const selectVisibleCandidate = () => {
       const visibleCandidates = visibleCandidatesAtCurrentPosition();
       if (forcedMatchIndex !== null) {
-        const forced = visibleCandidates.find((candidate) => candidate.matchIndex === forcedMatchIndex);
-        if (forced) return forced;
+        // Modified by IMSsensory (fork): when the measured element is not the
+        // action element, the reference's measurement index is the stable identity
+        // and the action index is not. Measured on es14: 157 anchors on the
+        // reference against 156 on the impl (Mapbox injects a.mapboxgl-ctrl-logo),
+        // so the forced action index 154 was visible on both sides and still named
+        // two different footer links - measurement index 0 (Terms and Conditions)
+        // on the reference, 1 (Legal) on the impl - with no fallbackReason
+        // recorded. Note: no double quote may appear in this blob, the whole eval
+        // argument is a double-quoted shell string.
+        // Both .utility a lists hold 3 entries in the same order, so the candidate
+        // whose measured element carries the reference's measurement index wins,
+        // and the action-index shift is recorded rather than trusted.
+        const measurementIndexOf = (candidate) => {
+          const measurementEl = resolveMeasurementEl(candidate.el);
+          return measurementEl ? measurementMatches.indexOf(measurementEl) : -1;
+        };
+        const nearerToForced = (left, right) =>
+          (Math.abs(left.matchIndex - forcedMatchIndex) - Math.abs(right.matchIndex - forcedMatchIndex)) ||
+          (left.complexity - right.complexity);
+        if (forcedMeasurementMatchIndex !== null && measureSelector !== actionSelector) {
+          const byMeasurement = visibleCandidates
+            .filter((candidate) => measurementIndexOf(candidate) === forcedMeasurementMatchIndex)
+            .sort(nearerToForced);
+          if (byMeasurement.length) {
+            const picked = byMeasurement[0];
+            if (picked.matchIndex !== forcedMatchIndex) {
+              picked.measurementIndexShift = picked.matchIndex - forcedMatchIndex;
+            }
+            return picked;
+          }
+          // The reference's measured element has no counterpart here. The forced
+          // action index is still preferred over the nearest-index guess, but the
+          // sidecar records that the measurement identity was not reproduced.
+          const unmatched = visibleCandidates.find((candidate) => candidate.matchIndex === forcedMatchIndex);
+          if (unmatched) {
+            unmatched.measurementUnmatched = true;
+            return unmatched;
+          }
+        } else {
+          const forced = visibleCandidates.find((candidate) => candidate.matchIndex === forcedMatchIndex);
+          if (forced) return forced;
+        }
         // Modified by IMSsensory (fork): the forced index comes from the other
         // side's match list. One JS-injected anchor missing on this side
         // (observed: Mapbox's <a class="mapboxgl-ctrl-logo">, 157 vs 156 <a>)
@@ -470,11 +536,15 @@ $(hover_state_snapshot_js)
         // neighbour and the run is reported unmeasurable although the target
         // renders. Fall back to the nearest-index visible candidate at the
         // forced scroll position and record the shift instead of giving up.
+        // Modified by IMSsensory (fork): last resort only. Index distance and
+        // backdrop complexity do not establish identity, so this path exists to
+        // keep a run measurable and always writes forced-index-shifted:<n>.
         if (forcedScrollY !== null && visibleCandidates.length) {
-          const sorted = visibleCandidates.slice().sort((left, right) =>
-            (Math.abs(left.matchIndex - forcedMatchIndex) - Math.abs(right.matchIndex - forcedMatchIndex)) ||
-            (left.complexity - right.complexity));
+          const sorted = visibleCandidates.slice().sort(nearerToForced);
           sorted[0].indexShift = sorted[0].matchIndex - forcedMatchIndex;
+          if (forcedMeasurementMatchIndex !== null && measureSelector !== actionSelector) {
+            sorted[0].measurementUnmatched = true;
+          }
           return sorted[0];
         }
         return null;
@@ -488,6 +558,15 @@ $(hover_state_snapshot_js)
     let selected = selectVisibleCandidate();
     let el = selected ? selected.el : null;
     if (selected && selected.indexShift) fallbackReason = 'forced-index-shifted:' + selected.indexShift;
+    // Modified by IMSsensory (fork): every weaker forced path is named in the sidecar.
+    if (selected && selected.measurementIndexShift) {
+      fallbackReason = 'forced-measurement-match-shifted:' + selected.measurementIndexShift;
+    }
+    if (selected && selected.measurementUnmatched) {
+      fallbackReason = fallbackReason
+        ? 'forced-measurement-index-unmatched+' + fallbackReason
+        : 'forced-measurement-index-unmatched';
+    }
     if (!el && forcedScrollY === null) {
       for (const candidate of matches) {
         if (!rendered(candidate)) continue;
@@ -587,6 +666,7 @@ $(hover_state_snapshot_js)
       measurementSelector: measureSelector,
       measurementMatchIndex: measurementMatches.indexOf(measurementEl),
       measurementMatchCount: measurementMatches.length,
+      forcedMeasurementMatchIndex,
       selection: {
         backdropComplexity: selected.complexity,
         scrollX: selected.scrollX,
@@ -663,6 +743,24 @@ value = json.loads(open(sys.argv[1], encoding="utf-8").read().strip())
 while isinstance(value, str):
     value = json.loads(value)
 match_index = value.get("matchIndex")
+if not isinstance(match_index, int) or isinstance(match_index, bool) or match_index < 0:
+    raise SystemExit(1)
+print(match_index)
+PY
+}
+
+# Modified by IMSsensory (fork): the reference's measurement match index, the
+# identity the impl side has to reproduce when the measured element is not the
+# action element.
+target_measurement_match_index_from_rect() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+value = json.loads(open(sys.argv[1], encoding="utf-8").read().strip())
+while isinstance(value, str):
+    value = json.loads(value)
+match_index = value.get("measurementMatchIndex")
 if not isinstance(match_index, int) or isinstance(match_index, bool) or match_index < 0:
     raise SystemExit(1)
 print(match_index)
@@ -1706,40 +1804,79 @@ print("1" if isinstance(v, dict) and v.get("range") else "0")' 2>/dev/null || ec
   # grows while the sweep scrolls (electrosonic.com: 8062px at load, 9169px
   # after one pass), so early samples use a shorter ruler than late ones and
   # every frame after the first lazy band is phase-shifted against an impl
-  # that was already fully laid out. Walk the page once, wait for pending
-  # images, return to the top, and only then capture. Applied identically to
-  # both sides; the sweep reveals layout, it does not change the sample grid.
+  # that was already fully laid out.
+  # This reveals the lazy layout WITHOUT scrolling: every lazy image is
+  # switched to loading="eager" and awaited in place. The earlier pre-scroll
+  # walked the page and dispatched scroll events before the first compared
+  # frame, which permanently fires one-shot reveals (measured on a fixture:
+  # 24 of 26 sampled positions matched the author trajectory, the remaining 2
+  # were pre-triggered, and the state variance fell from 2 values to 1). The
+  # eager pass reaches the same settled height on the live reference
+  # (8962 -> 9169, 0 images still pending) without emitting a scroll. A page
+  # whose lazy loading is JS-gated keeps the old walk as a last resort, which
+  # the sidecar records as scrollWalk. Applied identically to both sides.
   settle_lazy_layout() {
     local session="$1" label="$2"
     local settle_json
     settle_json="$(agent-browser --session "$session" eval "(async () => {
       const range = () => Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
       const before = document.documentElement.scrollHeight;
-      const step = Math.max(400, Math.floor(window.innerHeight * 0.75));
+      const started = performance.now();
+      const pending = () => Array.from(document.images).filter((img) => !img.complete).length;
+      const awaitImages = async (budgetMs) => {
+        while (pending() > 0 && performance.now() - started < budgetMs) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return pending();
+      };
+      let forcedEager = 0;
+      for (const img of Array.from(document.images)) {
+        if (img.loading === 'lazy') { img.loading = 'eager'; forcedEager += 1; }
+        if (typeof img.fetchPriority === 'string') img.fetchPriority = 'high';
+      }
       let passes = 0;
       let last = -1;
       while (passes < 4 && last !== document.documentElement.scrollHeight) {
         last = document.documentElement.scrollHeight;
-        for (let y = 0; y <= range(); y += step) {
-          window.scrollTo({top: y, behavior: 'instant'});
-          window.dispatchEvent(new Event('scroll'));
-          await new Promise((r) => setTimeout(r, 120));
-        }
-        window.scrollTo({top: range(), behavior: 'instant'});
+        await awaitImages(8000);
         await new Promise((r) => setTimeout(r, 200));
         passes += 1;
       }
-      const started = performance.now();
-      const pending = () => Array.from(document.images).filter((img) => !img.complete).length;
-      while (pending() > 0 && performance.now() - started < 4000) {
-        await new Promise((r) => setTimeout(r, 100));
+      const jsLazyLeft = document.querySelectorAll('img[data-src]:not([src]), img[data-lazy-src]:not([src]), img[data-original]:not([src])').length;
+      let scrollWalk = false;
+      if (pending() > 0 || jsLazyLeft > 0) {
+        scrollWalk = true;
+        const step = Math.max(400, Math.floor(window.innerHeight * 0.75));
+        let walkLast = -1;
+        let walkPasses = 0;
+        while (walkPasses < 4 && walkLast !== document.documentElement.scrollHeight) {
+          walkLast = document.documentElement.scrollHeight;
+          for (let y = 0; y <= range(); y += step) {
+            window.scrollTo({top: y, behavior: 'instant'});
+            window.dispatchEvent(new Event('scroll'));
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          window.scrollTo({top: range(), behavior: 'instant'});
+          await new Promise((r) => setTimeout(r, 200));
+          walkPasses += 1;
+        }
+        passes += walkPasses;
+        await awaitImages(12000);
+        window.scrollTo({top: 0, behavior: 'instant'});
+        await new Promise((r) => setTimeout(r, 250));
       }
-      window.scrollTo({top: 0, behavior: 'instant'});
-      await new Promise((r) => setTimeout(r, 250));
-      return JSON.stringify({before, after: document.documentElement.scrollHeight, passes, pendingImages: pending()});
+      return JSON.stringify({before, after: document.documentElement.scrollHeight, passes, forcedEager, jsLazyLeft, scrollWalk, pendingImages: pending()});
     })()" 2>/dev/null | tr -d '\n\r')"
     echo "  ▸ ${label} lazy-layout settle: ${settle_json:-unavailable}"
-    printf '%s\n' "${settle_json:-{}}" > "$OUT_DIR/settle-${label}.json" 2>/dev/null || true
+    # Modified by IMSsensory (fork): the sidecar used to end with a stray brace,
+    # because bash closes a brace-defaulted expansion at the first brace and
+    # emits the second one literally; both settle-*.json files were therefore
+    # invalid JSON and no reader could use them. The agent-browser payload is
+    # also a double-encoded JSON string, so it is unwrapped to a real object;
+    # anything that does not normalise to an object is recorded as empty.
+    settle_json="$(printf '%s' "${settle_json:-}" | python3 -c 'import json,sys;v=json.loads(sys.stdin.read().strip());v=json.loads(v) if isinstance(v,str) else v;print(json.dumps(v if isinstance(v,dict) else {}))' 2>/dev/null || true)"
+    case "$settle_json" in '{'*) : ;; *) settle_json='{}' ;; esac
+    printf '%s\n' "$settle_json" > "$OUT_DIR/settle-${label}.json" 2>/dev/null || true
   }
 
   capture_scroll_positions() {
@@ -2187,6 +2324,9 @@ else
       agent-browser --session "${SESSION}-orig" close 2>/dev/null
       exit 2
     fi
+    # Modified by IMSsensory (fork): missing measurement index is not fatal - a run
+    # whose measured element IS the action element has nothing extra to reproduce.
+    TARGET_ROI_FORCED_MEASUREMENT_INDEX="$(target_measurement_match_index_from_rect "$TARGET_ROI_REF_RAW" || true)"
     if ! TARGET_ROI_FORCED_SCROLL_Y=$(target_scroll_y_from_rect "$TARGET_ROI_REF_RAW"); then
       echo -e "${RED}UNMEASURABLE: reference hover target scroll state is unavailable${NC}"
       agent-browser --session "${SESSION}-orig" close 2>/dev/null
@@ -2229,7 +2369,7 @@ else
   mask_dynamic_selectors "${SESSION}-impl" impl
   if [ -n "$TARGET_ROI_SELECTOR" ]; then
     if ! capture_target_roi \
-        "${SESSION}-impl" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_IMPL_RAW" "$TARGET_ROI_FORCED_MATCH_INDEX" "$TARGET_ROI_FORCED_SCROLL_Y"; then
+        "${SESSION}-impl" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_IMPL_RAW" "$TARGET_ROI_FORCED_MATCH_INDEX" "$TARGET_ROI_FORCED_SCROLL_Y" "$TARGET_ROI_FORCED_MEASUREMENT_INDEX"; then
       echo -e "${RED}UNMEASURABLE: implementation hover target ROI capture failed${NC}"
       agent-browser --session "${SESSION}-impl" close 2>/dev/null
       exit 2
