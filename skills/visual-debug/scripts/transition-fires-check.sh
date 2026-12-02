@@ -636,8 +636,22 @@ const tfLadder = async (opener, isRestored) => {
 const tfWithNavGuards = async (fn) => {
   const state = { routed: 0, blocked: 0 };
   const block = (ev) => { state.blocked += 1; ev.preventDefault(); ev.stopPropagation(); };
+  // Modified by IMSsensory (fork): a non-navigating toggle anchor
+  // (<a href="javascript:void(0)" aria-haspopup aria-expanded>) is a
+  // disclosure control drawn as <a>, not a link. stopPropagation() in the
+  // capture phase stopped the click before it reached the listener on the
+  // parent li.menu__item--mega, so the mega-menu never opened and the entry
+  // failed as dead. Such an anchor now gets preventDefault() only; every
+  // anchor that really navigates keeps both guards. tfNavigates is local to
+  // tfRefusal, so its predicate is replicated here verbatim.
+  const lbNavigates = (n) => { const h = tfAttr(n, 'href').trim().toLowerCase(); return h !== '' && h !== '#' && !h.startsWith('javascript:'); };
+  const lbToggleAnchor = (n) => !lbNavigates(n) && (tfIsToggle(n) || tfHas(n, 'aria-controls') || tfHas(n, 'data-toggle') || tfHas(n, 'data-bs-toggle'));
+  const blockDefaultOnly = (ev) => { state.blocked += 1; ev.preventDefault(); };
   const linkBlock = (ev) => {
-    if (tfUp(ev.target, (n) => tfTag(n) === 'A' && tfHas(n, 'href'))) block(ev);
+    const anchor = tfUp(ev.target, (n) => tfTag(n) === 'A' && tfHas(n, 'href'));
+    if (!anchor) return;
+    if (lbToggleAnchor(anchor)) { blockDefaultOnly(ev); return; }
+    block(ev);
   };
   const saved = {};
   document.addEventListener('submit', block, true);

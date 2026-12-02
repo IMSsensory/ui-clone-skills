@@ -324,7 +324,41 @@ def section_for_entry(entry: dict[str, Any]) -> int | None:
         indexes = section_identity_indexes.get(identity, set())
         if len(indexes) == 1:
             return next(iter(indexes))
-    return section_for_top(first_number(entry, ("top", "y")))
+    fallback = section_for_top(first_number(entry, ("top", "y")))
+    # Modified by IMSsensory (fork): owner outside section-map. The capture
+    # names the image's semantic owner (e.g. "header main-header"); when that
+    # owner is not a declared section and the coordinate fallback lands only
+    # on a fixed/sticky overlay (a viewport-spanning layer that owns no
+    # media), the image belongs to an uncovered fragment, which the
+    # transpiler emits as _Uncovered*.tsx. Judge placement against those.
+    if fallback is not None and owner_outside_section_map(entry, fallback):
+        return UNCOVERED_OWNER
+    return fallback
+
+
+UNCOVERED_OWNER = -1
+
+
+def owner_outside_section_map(entry: dict[str, Any], index: int) -> bool:
+    row = next((r for r in section_rows if r["index"] == index), None)
+    if row is None or row["position"] not in {"fixed", "sticky"}:
+        return False
+    owner_keys = [
+        normalize_name(entry.get(key))
+        for key in ("ownerSectionId", "ownerSectionClass", "ownerSectionTag")
+    ]
+    owner_keys = [key for key in owner_keys if key]
+    if not owner_keys:
+        return False
+    return not any(key in section_identity_indexes for key in owner_keys)
+
+
+def uncovered_component_files() -> set[str]:
+    return {
+        relative_to_impl(path)
+        for path in source_files
+        if path.stem.startswith("_Uncovered")
+    }
 
 
 def component_path(file_value: str) -> Path:
@@ -759,6 +793,7 @@ def controller_evidence_for_section(source_classes: set[str]) -> str:
 checked = 0
 missing: list[dict[str, Any]] = []
 skipped = 0
+uncovered_owner_checked = 0
 
 for entry in visible:
     if not isinstance(entry, dict):
@@ -770,7 +805,12 @@ for entry in visible:
     if section_index is None:
         skipped += 1
         continue
-    files = sorted(component_files_by_index.get(section_index) or [])
+    if section_index == UNCOVERED_OWNER:
+        # Modified by IMSsensory (fork): owner outside section-map.
+        files = sorted(uncovered_component_files())
+        uncovered_owner_checked += 1
+    else:
+        files = sorted(component_files_by_index.get(section_index) or [])
     if not files:
         skipped += 1
         continue
@@ -824,7 +864,11 @@ for entry in visible:
                 "componentFile": files[0] if len(files) == 1 else files,
                 "missingComponentFiles": missing_files,
                 "needles": needles,
-                "reason": "asset not referenced by the component mapped to its ref section",
+                "reason": (
+                    "asset owner is outside section-map.json and no _Uncovered* component references it"
+                    if section_index == UNCOVERED_OWNER
+                    else "asset not referenced by the component mapped to its ref section"
+                ),
             }
         )
 
@@ -834,6 +878,7 @@ payload = {
     "status": status,
     "checked": checked,
     "skipped": skipped,
+    "uncoveredOwnerChecked": uncovered_owner_checked,
     "missingPlacements": missing,
     "implRoot": str(impl_root),
     "implSrcDir": str(impl_src),

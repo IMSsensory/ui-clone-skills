@@ -330,6 +330,16 @@ function selectorNeedles(selector) {
   }
 
   const stableSelector = stripFunctionalPseudos(selector);
+  // Modified by IMSsensory (fork): a bare tag selector ("a", "li", "h1")
+  // yielded no needles at all, because addNeedle drops anything shorter than
+  // 3 characters, and the entry was reported "not implemented" however
+  // faithfully it was built. Two JSX needles for the tag bypass the 3-char
+  // floor for these forms only; every other needle path is unchanged.
+  const bareTagSelector = stableSelector.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9-]*$/.test(bareTagSelector)) {
+    out.push('<' + bareTagSelector + ' ');
+    out.push('<' + bareTagSelector + '>');
+  }
   for (const piece of stableSelector.split(/[\s>+~,]+/).filter(Boolean)) {
     const withoutAttributes = piece.replace(/\[[^\]]*\]/g, '');
     const identifiers = [

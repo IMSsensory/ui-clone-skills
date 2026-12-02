@@ -1887,6 +1887,37 @@ def _check_verification_plan(self: Gate) -> list[CheckResult]:
                 out.append(CheckResult(label, "fail", msg, fix=fix))
             continue
 
+        # Modified by IMSsensory (fork): boundary-collisions.json is a LIST
+        # by contract (ui_clone/gates/boundary.py): `[]` means no breakpoint
+        # collision, a non-empty array carries one row per colliding
+        # breakpoint. The generic object-only requirement below rejected the
+        # genuine producer schema, so breakpoint-collision failed even on a
+        # clean sweep. Judge the list here and keep object handling unchanged
+        # for every other check.
+        if check_id == "breakpoint-collision" and isinstance(data, list):
+            if not data:
+                out.append(
+                    CheckResult(
+                        label,
+                        "pass",
+                        f"{check_id} — {produces} is [] (no breakpoint collisions)",
+                    )
+                )
+                continue
+            bp_summary = ", ".join(
+                str(row.get("bp", "?")) for row in data if isinstance(row, dict)
+            )
+            msg = (
+                f"{check_id} — {produces} reports {len(data)} breakpoint "
+                f"collision(s) at: {bp_summary or 'unknown breakpoint(s)'}. "
+                "See diagnosis.md -> Root Cause J for fix patterns."
+            )
+            if severity == "warn":
+                out.append(CheckResult(label, "warn", msg))
+            else:
+                out.append(CheckResult(label, "fail", msg, fix=fix))
+            continue
+
         if json_artifact and not isinstance(data, dict):
             out.append(
                 _resolved_issue(

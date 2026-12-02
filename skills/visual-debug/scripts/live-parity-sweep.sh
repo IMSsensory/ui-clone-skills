@@ -351,6 +351,11 @@ CENSUS_JS='(async () => {
   const normalizeText = (value) => String(value || "").replace(/\s+/g, " ").trim();
   const imageSrc = (img) => img.currentSrc || img.src || "";
   const imageFile = (src) => decodeURIComponent(src.split("/").pop().split("?")[0] || "");
+  // Modified by IMSsensory (fork): curated dynamic regions (REF_DIR/dynamic-regions.json)
+  const dynamicRegionSelectors = __DYNAMIC_REGION_SELECTORS_JSON__;
+  const inDynamicRegion = (el) => dynamicRegionSelectors.some((sel) => {
+    try { return !!el.closest(sel); } catch (e) { return false; }
+  });
   const paintAttrs = new Set(["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"]);
   const canonicalSvg = (node, ignorePaint) => {
     const attrs = [...node.attributes]
@@ -492,6 +497,13 @@ CENSUS_JS='(async () => {
     const display = String(ps.display || "");
     const bg = String(ps.backgroundImage || "");
     const opacity = parseFloat(ps.opacity || "1");
+    // Modified by IMSsensory (fork): content:none and content:normal generate
+    // NO box on ::before/::after, whatever background-image says, so such a
+    // pseudo-element is not active. Previously a background alone satisfied
+    // hasPaint and the census reported a pseudo-element the browser never
+    // paints, which showed up as a one-sided parity finding.
+    const contentTrimmed = content.trim();
+    if (contentTrimmed === "none" || contentTrimmed === "normal") return false;
     const hasPaint = bg !== "none" || !["none", "normal", "\"\"", "''", ""].includes(content);
     return display !== "none" && opacity > 0.01 && hasPaint && rect.width > 0 && rect.height > 0;
   };
@@ -523,6 +535,7 @@ CENSUS_JS='(async () => {
     headerHeight: (d.querySelector("header") || {}).offsetHeight || 0,
     imgCount: [...d.images].length,
     imgFiles: [...d.images].map(i => imageFile(imageSrc(i))).sort(),
+    dynamicRegionImgFiles: [...d.images].filter(inDynamicRegion).map(i => imageFile(imageSrc(i))).sort(),
     svgAssets,
     brokenImgs: [...d.images].filter(i => i.complete && i.naturalWidth === 0).length,
     fonts: [...new Set([...d.fonts].map(f => f.family))].sort(),
@@ -533,6 +546,26 @@ CENSUS_JS='(async () => {
   });
 })()'
 
+# Modified by IMSsensory (fork): curated dynamic regions. The same
+# REF_DIR/dynamic-regions.json that dynamic-behavior-parity reads (priority 1)
+# marks containers whose image vocabulary rotates on a timer; the census tags
+# images inside them so the Python judge compares their COUNT, not file names.
+DYNAMIC_REGION_SELECTORS_JSON=$(python3 - "$DIR/dynamic-regions.json" <<'PY'
+import json, sys
+from pathlib import Path
+out = []
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    for reg in (data.get("regions") or []) if isinstance(data, dict) else []:
+        sel = reg.get("selector") if isinstance(reg, dict) else None
+        if isinstance(sel, str) and sel.strip() and sel not in out:
+            out.append(sel)
+except (OSError, ValueError, AttributeError):
+    pass
+print(json.dumps(out))
+PY
+)
+CENSUS_JS="${CENSUS_JS/__DYNAMIC_REGION_SELECTORS_JSON__/$DYNAMIC_REGION_SELECTORS_JSON}"
 agent-browser --session "$S_REF" eval "$CENSUS_JS" 2>/dev/null > "$SHOTS/census-ref.raw"
 agent-browser --session "$S_IMPL" eval "$CENSUS_JS" 2>/dev/null > "$SHOTS/census-impl.raw"
 
@@ -662,6 +695,28 @@ if ref_normalization.get("status") not in {"absent", "applied"}:
 
 ref_imgs = ref.get("imgFiles") or []
 impl_imgs = impl.get("imgFiles") or []
+# Modified by IMSsensory (fork): curated dynamic regions (dynamic-regions.json).
+# Images inside a declared timer-rotated region are a rotating vocabulary on
+# BOTH sides (a 12-of-76 shuffle cannot match file names across two loads);
+# compare how many such images each side renders and keep the file lists as
+# an advisory record. Everything outside the regions is judged as before.
+ref_dyn_imgs = ref.get("dynamicRegionImgFiles") or []
+impl_dyn_imgs = impl.get("dynamicRegionImgFiles") or []
+if ref_dyn_imgs or impl_dyn_imgs:
+    ref_imgs = sorted((Counter(ref_imgs) - Counter(ref_dyn_imgs)).elements())
+    impl_imgs = sorted((Counter(impl_imgs) - Counter(impl_dyn_imgs)).elements())
+    dyn_row = {
+        "kind": "dynamic-region-images",
+        "ref": len(ref_dyn_imgs), "impl": len(impl_dyn_imgs),
+        "refFiles": ref_dyn_imgs[:20], "implFiles": impl_dyn_imgs[:20],
+        "note": "images inside curated dynamic-regions.json selectors; rotating vocabulary, count compared",
+    }
+    if len(ref_dyn_imgs) != len(impl_dyn_imgs):
+        dyn_row["kind"] = "dynamic-region-image-count-drift"
+        findings.append(dyn_row)
+    else:
+        dyn_row["advisory"] = True
+        advisory_findings.append(dyn_row)
 ref_img_counts = Counter(ref_imgs)
 impl_img_counts = Counter(impl_imgs)
 normalized_impl_counts = Counter(impl_img_counts)
