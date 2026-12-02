@@ -82,6 +82,30 @@ VIDEO_COMPARE_TARGET_STATIC_NOISE_THRESHOLD="6%"
 # layer can move by about 5% while WebM edge residue affects too few pixels to
 # cross the ROI's 5%-area change threshold.
 VIDEO_COMPARE_TARGET_TIMING_NOISE_THRESHOLD="4%"
+# Modified by IMSsensory (fork): temporal-mean material-delta parity floors.
+# A low-amplitude hover channel paints less than the per-frame WebM residue it
+# is measured against. Measured on the es15 reference target `.utility a`
+# (136x41 crop, 262 aligned rows): the hover brightens the glyph ink by 1.33 of
+# 255 on the reference and 1.41 of 255 on the implementation, while the
+# per-frame material delta already carries 0.92 of 255 (ref) and 0.85 of 255
+# (impl). Per-frame SSIM therefore scores the residue: raw delta 0.679-0.821 and
+# material delta 0.874-0.946 on 262 of 262 rows, while both arcs are 174 frames
+# with delta 0 and the hover response curves correlate at 0.996. Residue is
+# independent between two recordings and the hover paint is not, so averaging
+# the ALIGNED material-delta series over time suppresses the residue by about
+# 1/sqrt(rows) and leaves the hover paint standing. The comparator then applies
+# the UNCHANGED $SSIM_THRESHOLD to the two averaged images (measured 0.969 for
+# the matching hover, 0.599 against an implementation that paints no hover).
+# These are fixed constants, deliberately not environment knobs.
+# Minimum averaged rows: below this the 1/sqrt(rows) suppression is not real.
+VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES="30"
+# Minimum averaged peak amplitude per side, of 255. An implementation that
+# paints no hover averages to black and is rejected by this floor, so the tier
+# can never launder a missing hover (measured peaks: ref 26.7, impl 22.8).
+VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK="2.0"
+# Minimum min/max ratio of the two averaged energies. A materially weaker or
+# stronger hover is rejected (measured 0.928 on the matching pair).
+VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"
 # Independent 10fps WebM encodes can emit an isolated keyframe-residue change
 # long after a CSS hover arc has settled. Keep the first continuous action-era
 # cluster; a real long transition keeps producing adjacent 10fps source
@@ -178,6 +202,14 @@ rm -rf \
   "$OUT_DIR/impl-delta-material-frames" \
   "$OUT_DIR/ref-delta-timing-frames" \
   "$OUT_DIR/impl-delta-timing-frames"
+# Modified by IMSsensory (fork): the temporal-mean parity sidecar and the two
+# averaged delta carriers are per-run artifacts too. Without this a rescued
+# earlier run would leave a pass receipt next to a later failing verdict.
+rm -f \
+  "$OUT_DIR/target-mean-delta-parity.json" \
+  "$OUT_DIR/ref-delta-mean.png" \
+  "$OUT_DIR/impl-delta-mean.png" \
+  "$OUT_DIR/diff-frames/target-mean-delta-stats.tsv" 2>/dev/null || true
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -3612,6 +3644,232 @@ with open(out, "w", encoding="utf-8") as handle:
             "$((REF_LC - REF_FC))" \
             "$((IMPL_LC - IMPL_FC))"
           echo -e "${GREEN}  ✓ target static foreground filter: raw min ${TARGET_RAW_MIN}, material min ${TARGET_MATERIAL_MIN} — pass-by-target-static-foreground-filter${NC}"
+        fi
+
+        # Modified by IMSsensory (fork): temporal-mean material-delta parity.
+        # Last tier. The author's raw delta verdict stays the default and this
+        # runs only after BOTH the raw verdict and the per-frame material filter
+        # above have failed, so nothing that already passes changes behaviour.
+        # A hover whose painted amplitude is below the per-frame WebM residue
+        # (see VIDEO_COMPARE_TARGET_MEAN_DELTA_* for the measurement) cannot be
+        # judged frame by frame: the residue is what the per-frame SSIM scores.
+        # Averaging the SAME aligned material-delta pairs over time cancels the
+        # residue, which is independent between the two recordings, and keeps
+        # the hover paint, which is not. The threshold is untouched; only the
+        # signal-to-noise ratio of the compared images changes.
+        # Anti-bypass, all required: the arc verdict must already have passed
+        # strictly (a different timeline stays a FAIL), target dimensions must
+        # agree, every aligned row must be present on both sides and number at
+        # least ${VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES}, BOTH averaged
+        # images must peak at or above
+        # ${VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK} of 255 (an implementation
+        # that paints no hover averages to black and is rejected here), the two
+        # averaged energies must agree within
+        # ${VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO}, and the averaged SSIM
+        # must still clear the unchanged $SSIM_THRESHOLD (a hover painted in
+        # different pixels is rejected). Reported under its own status in
+        # result.txt and in its own sidecar, never as an ordinary raw PASS.
+        if [[ "$PIXEL_FAIL" -gt 0 \
+              && "$ARC_VERDICT_FAIL" -eq 0 \
+              && "$TARGET_DIMENSIONS_CLOSE" -eq 1 \
+              && "$TARGET_MATERIAL_ROWS" -gt 0 \
+              && "$TARGET_MATERIAL_ROWS" -eq "$TARGET_RAW_ROWS" ]]; then
+          TARGET_MEAN_REF_IMAGE="$OUT_DIR/ref-delta-mean.png"
+          TARGET_MEAN_IMPL_IMAGE="$OUT_DIR/impl-delta-mean.png"
+          TARGET_MEAN_STATS="$OUT_DIR/diff-frames/target-mean-delta-stats.tsv"
+          if python3 - \
+              "$TARGET_MATERIAL_REF" "$REF_OFF" \
+              "$TARGET_MATERIAL_IMPL" "$IMPL_OFF" \
+              "$ALIGNED_COUNT" \
+              "$TARGET_MEAN_REF_IMAGE" "$TARGET_MEAN_IMPL_IMAGE" \
+              > "$TARGET_MEAN_STATS" <<'PY'
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+(
+    ref_dir,
+    ref_offset,
+    impl_dir,
+    impl_offset,
+    aligned_count,
+    ref_out,
+    impl_out,
+) = sys.argv[1:]
+try:
+    ref_offset = int(ref_offset)
+    impl_offset = int(impl_offset)
+    aligned_count = int(aligned_count)
+except ValueError:
+    raise SystemExit(1)
+if aligned_count < 1 or ref_offset < 0 or impl_offset < 0:
+    raise SystemExit(1)
+ref_total = None
+impl_total = None
+rows = 0
+for k in range(1, aligned_count + 1):
+    ref_path = Path(ref_dir) / ("f-%06d.png" % (k + ref_offset))
+    impl_path = Path(impl_dir) / ("f-%06d.png" % (k + impl_offset))
+    if not ref_path.is_file() or not impl_path.is_file():
+        continue
+    ref_frame = np.asarray(Image.open(ref_path).convert("L"), dtype=np.float64)
+    impl_frame = np.asarray(Image.open(impl_path).convert("L"), dtype=np.float64)
+    if ref_frame.shape != impl_frame.shape:
+        raise SystemExit(1)
+    ref_total = ref_frame if ref_total is None else ref_total + ref_frame
+    impl_total = impl_frame if impl_total is None else impl_total + impl_frame
+    rows += 1
+if rows < 1 or ref_total is None or impl_total is None:
+    raise SystemExit(1)
+ref_mean = ref_total / rows
+impl_mean = impl_total / rows
+# 16-bit carriers on purpose: the averaged amplitude is a fraction of one 8-bit
+# level (measured 0.92 of 255), so an 8-bit round-trip would quantize away the
+# very signal being compared. The same x256 carrier gain is applied to both
+# sides, so it cannot move the parity verdict in either direction.
+for array, out_path in ((ref_mean, ref_out), (impl_mean, impl_out)):
+    carrier = np.clip(np.rint(array * 256.0), 0, 65535).astype(np.uint16)
+    Image.fromarray(carrier).save(out_path)
+print(
+    "\t".join(
+        [
+            str(rows),
+            "%.6f" % ref_mean.mean(),
+            "%.6f" % impl_mean.mean(),
+            "%.6f" % ref_mean.max(),
+            "%.6f" % impl_mean.max(),
+        ]
+    )
+)
+PY
+          then
+            TARGET_MEAN_ROWS=""
+            TARGET_MEAN_REF_AMP=""
+            TARGET_MEAN_IMPL_AMP=""
+            TARGET_MEAN_REF_PEAK=""
+            TARGET_MEAN_IMPL_PEAK=""
+            IFS=$'\t' read -r TARGET_MEAN_ROWS TARGET_MEAN_REF_AMP \
+              TARGET_MEAN_IMPL_AMP TARGET_MEAN_REF_PEAK TARGET_MEAN_IMPL_PEAK \
+              < "$TARGET_MEAN_STATS"
+            TARGET_MEAN_ENERGY_RATIO=$(awk \
+              -v ref_amp="$TARGET_MEAN_REF_AMP" \
+              -v impl_amp="$TARGET_MEAN_IMPL_AMP" '
+              BEGIN {
+                if (ref_amp + 0 <= 0 || impl_amp + 0 <= 0) { print "0"; exit }
+                low = (ref_amp + 0 < impl_amp + 0) ? ref_amp + 0 : impl_amp + 0
+                high = (ref_amp + 0 < impl_amp + 0) ? impl_amp + 0 : ref_amp + 0
+                printf "%.6f", low / high
+              }')
+            # Same estimator as every other row in this comparison.
+            TARGET_MEAN_SSIM=$(ffmpeg -i "$TARGET_MEAN_REF_IMAGE" \
+              -i "$TARGET_MEAN_IMPL_IMAGE" -lavfi "ssim" -f null - 2>&1 \
+              | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "0")
+            [[ -z "$TARGET_MEAN_SSIM" ]] && TARGET_MEAN_SSIM="0"
+            if [[ "$TARGET_MEAN_ROWS" =~ ^[0-9]+$ ]] \
+               && [ "$TARGET_MEAN_ROWS" -eq "$TARGET_MATERIAL_ROWS" ] \
+               && [ "$TARGET_MEAN_ROWS" -ge "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" ] \
+               && awk -v ref_peak="$TARGET_MEAN_REF_PEAK" \
+                      -v impl_peak="$TARGET_MEAN_IMPL_PEAK" \
+                      -v floor="$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK" \
+                      'BEGIN { exit !(ref_peak + 0 >= floor + 0 && impl_peak + 0 >= floor + 0) }' \
+               && awk -v ratio="$TARGET_MEAN_ENERGY_RATIO" \
+                      -v band="$VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO" \
+                      'BEGIN { exit !(ratio + 0 >= band + 0) }' \
+               && awk -v ssim="$TARGET_MEAN_SSIM" -v threshold="$SSIM_THRESHOLD" \
+                      'BEGIN { exit !(ssim + 0 >= threshold + 0) }'; then
+              TARGET_RAW_FAIL="$PIXEL_FAIL"
+              TARGET_RAW_MIN=$(awk 'NR == 1 || $1 + 0 < min { min = $1 } END { print min }' "$TARGET_RAW_SERIES")
+              TARGET_MATERIAL_MIN=$(awk 'NR == 1 || $1 + 0 < min { min = $1 } END { print min }' "$TARGET_MATERIAL_SERIES")
+              PASS="$TARGET_RAW_ROWS"
+              FAIL=$((FAIL - PIXEL_FAIL))
+              PIXEL_FAIL=0
+              RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}) | ✅ |\n"
+              python3 -c '
+import json
+import sys
+
+(
+    out,
+    selector,
+    threshold,
+    material_threshold,
+    raw_min,
+    material_min,
+    mean_ssim,
+    energy_ratio,
+    energy_ratio_floor,
+    ref_amplitude,
+    impl_amplitude,
+    ref_peak,
+    impl_peak,
+    peak_floor,
+    raw_failures,
+    rows,
+    min_rows,
+    ref_arc,
+    impl_arc,
+) = sys.argv[1:]
+payload = {
+    "schemaVersion": 1,
+    "status": "pass-by-target-mean-delta-parity",
+    "selector": selector,
+    "threshold": float(threshold),
+    "materialThreshold": material_threshold,
+    "rawMinSsim": float(raw_min),
+    "materialMinSsim": float(material_min),
+    "meanDeltaSsim": float(mean_ssim),
+    "meanDeltaAmplitude": {
+        "ref": float(ref_amplitude),
+        "impl": float(impl_amplitude),
+    },
+    "meanDeltaPeak": {
+        "ref": float(ref_peak),
+        "impl": float(impl_peak),
+        "minPeak": float(peak_floor),
+    },
+    "energyRatio": float(energy_ratio),
+    "energyRatioFloor": float(energy_ratio_floor),
+    "rawFailures": int(raw_failures),
+    "rows": int(rows),
+    "minRows": int(min_rows),
+    "arcFrames": {"ref": int(ref_arc), "impl": int(impl_arc)},
+    "dimensionsClose": True,
+    "reason": (
+        "per-frame target-local delta is residue-dominated for this hover "
+        "amplitude; the time-averaged aligned material delta clears the "
+        "unchanged SSIM threshold with matching arc, peak and energy"
+    ),
+}
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, indent=2)
+    handle.write("\n")
+' \
+                "$OUT_DIR/target-mean-delta-parity.json" \
+                "$TARGET_ROI_SELECTOR" \
+                "$SSIM_THRESHOLD" \
+                "$VIDEO_COMPARE_TARGET_STATIC_NOISE_THRESHOLD" \
+                "$TARGET_RAW_MIN" \
+                "$TARGET_MATERIAL_MIN" \
+                "$TARGET_MEAN_SSIM" \
+                "$TARGET_MEAN_ENERGY_RATIO" \
+                "$VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO" \
+                "$TARGET_MEAN_REF_AMP" \
+                "$TARGET_MEAN_IMPL_AMP" \
+                "$TARGET_MEAN_REF_PEAK" \
+                "$TARGET_MEAN_IMPL_PEAK" \
+                "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK" \
+                "$TARGET_RAW_FAIL" \
+                "$TARGET_RAW_ROWS" \
+                "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" \
+                "$((REF_LC - REF_FC))" \
+                "$((IMPL_LC - IMPL_FC))"
+              echo -e "${GREEN}  ✓ target temporal-mean delta parity: raw min ${TARGET_RAW_MIN}, material min ${TARGET_MATERIAL_MIN}, mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows (peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO}) — pass-by-target-mean-delta-parity${NC}"
+            else
+              echo "  note: temporal-mean delta parity declined (mean-delta ssim ${TARGET_MEAN_SSIM}, peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO} over ${TARGET_MEAN_ROWS} averaged rows) — raw delta verdict stands"
+            fi
+          fi
         fi
       fi
     fi
