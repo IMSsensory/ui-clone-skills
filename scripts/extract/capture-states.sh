@@ -259,6 +259,112 @@ EVAL_JS='(async () => {
     return nodeIdentityFor(el, createdSinceLastSurvey === true);
   };
 
+  // Modified by IMSsensory (fork): paint detection for the paintless-container
+  // rule. A container that paints nothing itself (transparent background, no
+  // background image, no visible border, no shadow, no outline, no own text,
+  // not a replaced element, no painting pseudo-element) and that has no
+  // visible painted descendant covers the viewport without showing anything.
+  // Observed: the HubSpot web-interactives top anchor, a fixed inset-0
+  // z-index 9999 box whose only child sits at opacity 0. It cannot be an
+  // overlay and it cannot be a splash, and recording it as one reports a
+  // never-exiting overlay on a page that paints no overlay at all. The same
+  // predicate guards the candidate list in splash-lifecycle-probe.js (fork
+  // patch 11), so both sides refuse the same nodes. Conservative by
+  // construction: an uncertain case answers yes, and the walk bound answers
+  // yes as well, so a false overlay is loud while a missed splash is not.
+  // (No apostrophes in this block: EVAL_JS is a single-quoted shell string.)
+  const PAINTLESS_WALK_BUDGET = 2000;
+  const PAINTING_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "SVG", "PICTURE", "IFRAME"]);
+  const EMPTY_PSEUDO_CONTENT = String.fromCharCode(34, 34);
+  const colorPaints = (value) => {
+    const v = String(value || "").trim().toLowerCase();
+    if (!v || v === "transparent") return false;
+    const m = v.match(/rgba?\(([^)]+)\)/);
+    if (!m) return true;
+    const parts = m[1].split(",");
+    if (parts.length < 4) return true;
+    return Number.parseFloat(parts[3]) > 0.05;
+  };
+  const pseudoPaints = (el, which) => {
+    let ps = null;
+    try { ps = getComputedStyle(el, which); } catch (e) { return true; }
+    if (!ps) return false;
+    const content = String(ps.content || "").trim().toLowerCase();
+    if (!content || content === "none" || content === "normal") return false;
+    if (colorPaints(ps.backgroundColor)) return true;
+    if (ps.backgroundImage && ps.backgroundImage !== "none") return true;
+    if (ps.boxShadow && ps.boxShadow !== "none") return true;
+    const bw = Number.parseFloat(ps.borderTopWidth || "0") +
+      Number.parseFloat(ps.borderRightWidth || "0") +
+      Number.parseFloat(ps.borderBottomWidth || "0") +
+      Number.parseFloat(ps.borderLeftWidth || "0");
+    if (bw > 0 && colorPaints(ps.borderTopColor)) return true;
+    // Anything other than an empty quoted string draws text or an image.
+    return content !== EMPTY_PSEUDO_CONTENT;
+  };
+  const paintsOwnContent = (el, cs) => {
+    if (!cs) return true;
+    if (colorPaints(cs.backgroundColor)) return true;
+    if (cs.backgroundImage && cs.backgroundImage !== "none") return true;
+    for (const side of ["Top", "Right", "Bottom", "Left"]) {
+      if (
+        Number.parseFloat(cs[`border${side}Width`] || "0") > 0 &&
+        String(cs[`border${side}Style`] || "none") !== "none" &&
+        colorPaints(cs[`border${side}Color`])
+      ) return true;
+    }
+    if (cs.boxShadow && cs.boxShadow !== "none") return true;
+    if (
+      Number.parseFloat(cs.outlineWidth || "0") > 0 &&
+      String(cs.outlineStyle || "none") !== "none"
+    ) return true;
+    if (PAINTING_TAGS.has(String(el.tagName || "").toUpperCase())) return true;
+    for (const node of el.childNodes || []) {
+      if (node.nodeType === Node.TEXT_NODE && String(node.textContent || "").trim()) {
+        if (colorPaints(cs.color)) return true;
+        break;
+      }
+    }
+    if (pseudoPaints(el, "::before")) return true;
+    if (pseudoPaints(el, "::after")) return true;
+    return false;
+  };
+  const hasVisiblePaintedDescendant = (el) => {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    let budget = PAINTLESS_WALK_BUDGET;
+    const queue = [];
+    const pushChildren = (node, opacity) => {
+      for (const child of node.children || []) queue.push({ el: child, opacity });
+      if (node.shadowRoot) {
+        for (const child of node.shadowRoot.children || []) queue.push({ el: child, opacity });
+      }
+    };
+    pushChildren(el, 1);
+    while (queue.length) {
+      if (budget <= 0) return true;
+      budget -= 1;
+      const entry = queue.shift();
+      const child = entry.el;
+      let cs = null;
+      try { cs = getComputedStyle(child); } catch (e) { return true; }
+      if (!cs) return true;
+      if (cs.display === "none") continue;
+      const ownOpacity = Number.parseFloat(cs.opacity || "1");
+      const opacity = entry.opacity * (Number.isFinite(ownOpacity) ? ownOpacity : 1);
+      if (opacity <= 0.05) continue;
+      // visibility: hidden hides this node, not a descendant that sets
+      // visibility: visible again, so the subtree is still walked.
+      if (cs.visibility !== "hidden") {
+        const r = child.getBoundingClientRect();
+        const visibleWidth = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const visibleHeight = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        if (visibleWidth * visibleHeight > 0 && paintsOwnContent(child, cs)) return true;
+      }
+      pushChildren(child, opacity);
+    }
+    return false;
+  };
+
   // One pass over every rendered element measures two different things.
   //
   // `overlay` is the splash probe: the largest viewport-covering element that
@@ -301,6 +407,11 @@ EVAL_JS='(async () => {
         const opacity = Number.parseFloat(cs.opacity || "1");
         const rendered = opacity > 0.05 && cs.visibility !== "hidden" && cs.display !== "none";
         if (!rendered) continue;
+        // Modified by IMSsensory (fork): a paintless container is neither a
+        // covering element nor an overlay candidate. Placed before identityFor
+        // so the host leaves both the covering map and the overlay branch.
+        const material = paintsOwnContent(el, cs) || hasVisiblePaintedDescendant(el);
+        if (!material) continue;
         const identity = identityFor(el, createdSinceLastSurvey);
         if (identity) {
           covering[identity] = Math.round(viewportCoverage * 100) / 100;
@@ -451,6 +562,10 @@ EVAL_JS='(async () => {
         if (r.right <= 0 || r.left >= window.innerWidth || r.bottom <= 0 || r.top >= window.innerHeight) continue;
         const cs = getComputedStyle(el);
         if (!effectivelyRendered(el, cs)) continue;
+        // Modified by IMSsensory (fork): a paintless container carries no
+        // visible structure, so it does not belong in the labels channel either.
+        const material = paintsOwnContent(el, cs) || hasVisiblePaintedDescendant(el);
+        if (!material) continue;
         const selector = selectorFor(el);
         if (selector) {
           const childNodes = Array.from(el.childNodes || []);
