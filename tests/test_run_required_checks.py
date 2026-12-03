@@ -3363,3 +3363,162 @@ def test_zero_materialized_sections_still_blocks_motion_dispatch(
     executed = (ref / "executed").read_text().splitlines()
     assert "transition-fires" not in executed
     assert not (ref / "video-motion-compare.json").exists()
+
+
+
+# Modified by IMSsensory (fork): latka 62 (IMSsensory) tests. Retry receipts
+# built from rc=0 runs on a verdict-less artifact (font-parity object without
+# status, breakpoint-collision list) never reach NO_PROGRESS; status-bearing
+# failures still do.
+_LATKA62_PRODUCER = """#!/usr/bin/env bash
+set -eu
+ref="$1"
+echo run >> "$ref/producer-runs"
+target="$ref/$(cat "$ref/producer-target")"
+mkdir -p "$(dirname "$target")"
+case "$(cat "$ref/producer-mode")" in
+  dict) printf '%s\\n' '{"ref":"Overpass","impl":"Overpass","parity":"match"}' > "$target"; exit 0 ;;
+  list) printf '%s\\n' '[]' > "$target"; exit 0 ;;
+  status-fail-rc0) printf '%s\\n' '{"status":"fail"}' > "$target"; exit 0 ;;
+  status-fail-rc1) printf '%s\\n' '{"status":"fail"}' > "$target"; exit 1 ;;
+esac
+exit 2
+"""
+
+
+def _latka62_setup(tmp_path: Path, cid: str, produces: str, mode: str) -> tuple[Path, Path]:
+    root = _project_root()
+    ref = tmp_path / "ref"
+    impl = tmp_path / "impl"
+    ref.mkdir()
+    _make_impl_root(impl)
+    (ref / ".impl-root").write_text(str(impl) + "\n", encoding="utf-8")
+    producer = tmp_path / "latka62-producer.sh"
+    producer.write_text(_LATKA62_PRODUCER, encoding="utf-8")
+    producer.chmod(0o755)
+    (ref / "producer-target").write_text(produces, encoding="utf-8")
+    (ref / "producer-mode").write_text(mode, encoding="utf-8")
+    (ref / "verification-plan.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "requiredChecks": [
+                    {
+                        "id": cid,
+                        "script": str(producer),
+                        "argsRecipe": "{ref_dir}",
+                        "produces": produces,
+                        "severity": "block",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root, ref
+
+
+def _latka62_run(root: Path, ref: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PLUGIN_ROOT"] = str(root)
+    return subprocess.run(
+        [
+            "bash",
+            str(root / "scripts" / "verify" / "run-required-checks.sh"),
+            "latka62-test",
+            "https://example.test",
+            "http://127.0.0.1:1",
+            str(ref),
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _latka62_receipt(ref: Path, cid: str) -> Path:
+    return ref / "iteration-retries" / (hashlib.sha256(cid.encode()).hexdigest() + ".json")
+
+
+def _latka62_runs(ref: Path) -> int:
+    path = ref / "producer-runs"
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+@pytest.mark.parametrize(
+    ("cid", "produces", "mode"),
+    [
+        ("font-parity", "font-parity.json", "dict"),
+        ("breakpoint-collision", "responsive/boundary-collisions.json", "list"),
+    ],
+)
+def test_latka62_verdictless_rc0_pass_never_reaches_no_progress(
+    tmp_path: Path, cid: str, produces: str, mode: str
+) -> None:
+    root, ref = _latka62_setup(tmp_path, cid, produces, mode)
+    for _ in range(3):
+        proc = _latka62_run(root, ref)
+        assert "NO_PROGRESS" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    assert _latka62_runs(ref) == 3
+    assert not _latka62_receipt(ref, cid).exists()
+
+
+@pytest.mark.parametrize("mode", ["status-fail-rc0", "status-fail-rc1"])
+def test_latka62_status_bearing_failure_still_reaches_no_progress(
+    tmp_path: Path, mode: str
+) -> None:
+    root, ref = _latka62_setup(tmp_path, "font-parity", "font-parity.json", mode)
+    outputs = [_latka62_run(root, ref) for _ in range(3)]
+    third = outputs[2].stdout + outputs[2].stderr
+    assert "font-parity: NO_PROGRESS" in third, third
+    assert _latka62_runs(ref) == 2
+    receipt = json.loads(_latka62_receipt(ref, "font-parity").read_text())
+    assert receipt["attempts"] == 2
+
+
+@pytest.mark.parametrize(("recorded_rc", "rescued"), [(0, True), (1, False)])
+def test_latka62_guard_resets_only_an_exact_rc0_verdictless_receipt(
+    tmp_path: Path, recorded_rc: int, rescued: bool
+) -> None:
+    from ui_clone.check_iteration import _read_artifact, _stable
+
+    root, ref = _latka62_setup(tmp_path, "font-parity", "font-parity.json", "status-fail-rc1")
+    _latka62_run(root, ref)
+    receipt_path = _latka62_receipt(ref, "font-parity")
+    receipt = json.loads(receipt_path.read_text())
+    artifact = ref / "font-parity.json"
+    artifact.write_text(
+        json.dumps({"ref": "Overpass", "impl": "Overpass", "parity": "match"}),
+        encoding="utf-8",
+    )
+    # Pre-latka-62 receipt: two identical attempts, same inputHash as the
+    # dispatcher's own fingerprint, signature over the verdict-less artifact.
+    receipt.update(
+        {
+            "category": "implementation",
+            "attempts": 2,
+            "status": "needs-diagnosis",
+            "failureSignature": hashlib.sha256(
+                json.dumps(
+                    ["implementation", recorded_rc, _stable(_read_artifact(artifact))],
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest(),
+        }
+    )
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    (ref / "producer-mode").write_text("dict", encoding="utf-8")
+
+    proc = _latka62_run(root, ref)
+    output = proc.stdout + proc.stderr
+    if rescued:
+        assert "retry receipt reset" in output, output
+        assert "NO_PROGRESS" not in output, output
+        assert _latka62_runs(ref) == 2
+        assert not receipt_path.exists()
+    else:
+        assert "font-parity: NO_PROGRESS" in output, output
+        assert _latka62_runs(ref) == 1
+        assert json.loads(receipt_path.read_text())["attempts"] == 2

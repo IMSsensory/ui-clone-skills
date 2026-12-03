@@ -484,8 +484,14 @@ def hover_state_partial_result(
             "unmeasurable verdicts"
         )
 
+    # Modified by IMSsensory (fork): latka 61 (IMSsensory) - the section
+    # header type is any hover-family trigger the writer emits
+    # (hover-state-compare.sh:2125 echoes $TTYPE: synth-hover-css,
+    # synth-hover-candidate, synth-hover-manifest, or a regions triggerType
+    # matching [Hh]over), not only `hover` / `css-hover`.
     section_matches = re.findall(
-        r"^##\s+(.+?)\s+\((?:css-)?hover\)\s+\[([^\]\r\n]+)\]\s*$"
+        r"^##\s+(.+?)\s+\([^()\r\n]*[Hh]over[^()\r\n]*\)"
+        r"\s+\[([^\]\r\n]+)\]\s*$"
         r"\nselector:\s*(\S[^\r\n]*?)\s*$",
         text,
         flags=re.MULTILINE,

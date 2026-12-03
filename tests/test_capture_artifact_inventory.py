@@ -931,3 +931,127 @@ def test_capture_artifact_inventory_rejects_scroll_without_endpoint_change(tmp_p
 
     assert proc.returncode == 1
     assert any(item["reason"] == "scroll endpoint rasters are identical" for item in payload["missingArtifacts"])
+
+
+
+# Modified by IMSsensory (fork): latka 63 (IMSsensory) tests. Values are the
+# es19 evidence for auto-hover-3 (.button--text, 2026-12-03).
+import pytest  # noqa: E402
+
+_L63_IDLE = "clip/ref/03-auto-hover-3-idle.png"
+_L63_ACTIVE = "clip/ref/03-auto-hover-3-active.png"
+
+
+def _latka63_ref(tmp_path: Path, mutate: str | None = None) -> Path:
+    ref = tmp_path / "ref"
+    (ref / "clip" / "ref").mkdir(parents=True)
+    _write_png(ref / _L63_IDLE, seed=11)
+    _write_png(ref / _L63_ACTIVE, seed=11)
+    region: dict[str, Any] = {
+        "name": "auto-hover-3",
+        "triggerType": "hover",
+        "selector": ".button--text",
+        "artifacts": {"idle": _L63_IDLE, "active": _L63_ACTIVE},
+    }
+    animation: dict[str, Any] = {
+        "type": "css-hover",
+        "changedProperties": ["::before:opacity", "borderColor", "height"],
+        "from": {"::before:opacity": "0", "borderColor": "rgb(0, 0, 0)", "height": "18.75px"},
+        "to": {
+            "::before:opacity": "1",
+            "borderColor": "rgb(0, 0, 0) rgb(0, 0, 0) rgb(34, 34, 34)",
+            "height": "19.75px",
+        },
+        "duration": "0.2s",
+        "pixelCorroborated": False,
+        "outsideBoxChange": ["::before:opacity"],
+    }
+    entry: dict[str, Any] = {
+        "id": "03-auto-hover-3",
+        "trigger": "hover",
+        "target": ".button--text",
+        "animation": animation,
+        "reference_frames": [_L63_IDLE, _L63_ACTIVE],
+    }
+    fallback: dict[str, Any] | None = {
+        "schemaVersion": 1,
+        "status": "pass",
+        "entries": [{"id": "03-auto-hover-3", "status": "static-verified"}],
+    }
+    if mutate == "pixel-corroborated":
+        animation["pixelCorroborated"] = True
+    elif mutate == "pixel-corroborated-absent":
+        del animation["pixelCorroborated"]
+    elif mutate == "no-size-change":
+        animation["changedProperties"] = ["::before:opacity", "borderColor"]
+        del animation["from"]["height"], animation["to"]["height"]
+    elif mutate == "size-value-unchanged":
+        animation["to"]["height"] = "18.75px"
+    elif mutate == "rendered-pixels":
+        animation["changedProperties"] = ["renderedPixels", "height"]
+    elif mutate == "fallback-failed":
+        fallback["entries"][0]["status"] = "failed"
+    elif mutate == "fallback-ambiguous":
+        fallback["entries"].append({"id": "03-auto-hover-3", "status": "verified"})
+    elif mutate == "fallback-missing":
+        fallback = None
+    elif mutate == "spec-unbound":
+        entry["reference_frames"] = [_L63_ACTIVE, _L63_IDLE]
+    elif mutate == "click-toggle-trigger":
+        region["triggerType"] = "click-toggle"
+    elif mutate is not None:
+        raise AssertionError(mutate)
+    (ref / "regions.json").write_text(json.dumps({"hover": [region]}))
+    (ref / "transition-spec.json").write_text(json.dumps({"transitions": [entry]}))
+    if fallback is not None:
+        (ref / "hover-fallback.json").write_text(json.dumps(fallback))
+    return ref
+
+
+def test_latka63_identical_hover_pair_with_outside_box_size_change_passes(
+    tmp_path: Path,
+) -> None:
+    ref = _latka63_ref(tmp_path)
+
+    proc, payload = _run_inventory(ref)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["status"] == "pass"
+    assert payload["missingArtifacts"] == []
+    accepted = payload["acceptedIdenticalRasters"]
+    assert len(accepted) == 1
+    assert accepted[0]["specId"] == "03-auto-hover-3"
+    assert accepted[0]["sizeChange"] == {"height": ["18.75px", "19.75px"]}
+    assert accepted[0]["hoverFallbackStatus"] == "static-verified"
+    assert len(accepted[0]["hoverFallbackSha256"]) == 64
+    assert "pixelCorroborated=false" in accepted[0]["reason"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "pixel-corroborated",
+        "pixel-corroborated-absent",
+        "no-size-change",
+        "size-value-unchanged",
+        "rendered-pixels",
+        "fallback-failed",
+        "fallback-ambiguous",
+        "fallback-missing",
+        "spec-unbound",
+        "click-toggle-trigger",
+    ],
+)
+def test_latka63_identical_pair_without_full_evidence_still_fails(
+    tmp_path: Path, mutate: str
+) -> None:
+    ref = _latka63_ref(tmp_path, mutate)
+
+    proc, payload = _run_inventory(ref)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert any(
+        item["reason"] == "required state rasters are identical"
+        for item in payload["missingArtifacts"]
+    )
+    assert "acceptedIdenticalRasters" not in payload

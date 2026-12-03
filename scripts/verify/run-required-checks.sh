@@ -242,6 +242,40 @@ _hover_state_partial_valid() {
   PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" "$_RUN_REQUIRED_HELPERS" hover-state-partial-valid "$REF_DIR" "$1"
 }
 
+# Modified by IMSsensory (fork): latka 62 (IMSsensory) - a retry receipt whose
+# recorded attempts were producer rc=0 runs on a verdict-less JSON artifact (a
+# list, or an object without `status`) records a misclassification by
+# check_iteration.classify, not a check failure: the dispatcher counted those
+# runs as PASS. The receipt is removed only when its failureSignature
+# recomputes exactly for rc=0 over the artifact on disk; a status-bearing
+# artifact or any nonzero rc keeps the NO_PROGRESS guard.
+_retry_receipt_verdictless_pass_reset() {  # <cid> <artifact>
+  PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -c "
+import hashlib, json, sys
+from pathlib import Path
+from ui_clone.check_iteration import _read, _read_artifact, _receipt, _stable
+ref, cid, art = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+receipt = _receipt(ref, cid)
+rec = _read(receipt)
+category = rec.get('category')
+if not receipt.is_file() or category not in ('implementation', 'missing'):
+    sys.exit(1)
+try:
+    raw = json.loads(art.read_text(encoding='utf-8'))
+except (OSError, ValueError):
+    sys.exit(1)
+if isinstance(raw, dict) and 'status' in raw:
+    sys.exit(1)
+signature = hashlib.sha256(
+    json.dumps([category, 0, _stable(_read_artifact(art))], sort_keys=True).encode()
+).hexdigest()
+if rec.get('failureSignature') != signature:
+    sys.exit(1)
+receipt.unlink()
+print('retry receipt reset: recorded attempt(s) were rc=0 on a verdict-less artifact (' + category + ')')
+" "$REF_DIR" "$1" "$2"
+}
+
 _required_check_reusable() {
   PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" "$_RUN_REQUIRED_HELPERS" required-check-reusable "$REF_DIR" "$1" "$2"
 }
@@ -511,6 +545,13 @@ except Exception:
   fi
   PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_iteration guard "$REF_DIR" "$cid" "$IMPL_ROOT" "$script_path" "$REF_URL" "$IMPL_URL"
   _retry_guard=$?
+  # Modified by IMSsensory (fork): latka 62 (IMSsensory) - NO_PROGRESS built
+  # from rc=0 verdict-less passes is reset and the row is dispatched.
+  if [ "$_retry_guard" -eq 3 ] \
+    && _latka62_note=$(_retry_receipt_verdictless_pass_reset "$cid" "$art" 2>/dev/null); then
+    echo "  → $cid: $_latka62_note; dispatching (no-progress guard does not apply)" >&2
+    _retry_guard=0
+  fi
   if [ "$_retry_guard" -eq 3 ]; then
     echo "  → $cid: NO_PROGRESS — two identical failures with unchanged inputs; inspect iteration-retries/*.json and diagnose before retrying." >&2
     FAIL=$((FAIL + 1))
@@ -756,6 +797,11 @@ except Exception:
   if ! PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_iteration record "$REF_DIR" "$cid" "$IMPL_ROOT" "$script_path" "$REF_URL" "$IMPL_URL" "$art" "$rc" "$_artifact_fresh"; then
     SETUP_FAILURE=1
     break
+  fi
+  # Modified by IMSsensory (fork): latka 62 (IMSsensory) - a dispatcher PASS
+  # (rc=0, fresh verdict-less artifact) is not a retry attempt.
+  if [ "$rc" -eq 0 ] && [ "$_artifact_fresh" = "1" ]; then
+    _retry_receipt_verdictless_pass_reset "$cid" "$art" >/dev/null 2>&1 || true
   fi
   # Seed/update the per-check input-hash sidecar (B1) only when the artifact was
   # freshly written this run and is reusable evidence: pass, cacheable advisory,

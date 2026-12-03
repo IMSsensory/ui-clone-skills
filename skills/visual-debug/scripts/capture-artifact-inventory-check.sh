@@ -7,6 +7,8 @@
 # Reads:
 #   <ref-dir>/regions.json
 #   <ref-dir>/transition-spec.json when present
+#   <ref-dir>/hover-fallback.json when present (Modified by IMSsensory (fork):
+#     latka 63 (IMSsensory) - corroborates an identical hover raster pair)
 #
 # Writes:
 #   <ref-dir>/capture-artifact-inventory.json
@@ -237,6 +239,109 @@ def record_identical(
     )
 
 
+# Modified by IMSsensory (fork): latka 63 (IMSsensory) - an identical
+# idle/active hover pair is a failure only when nothing else proves the hover.
+# capture-region-artifacts.py crops the IDLE border box and keeps a
+# pixel-identical pair when it measured a computed-style delta, writing
+# pixelCorroborated false; a size growth lies outside that box by
+# construction. Accepted only when the transition-spec entry bound to exactly
+# these two rasters records pixelCorroborated false and a changed height or
+# width, and hover-fallback.json verifies the same entry id.
+HOVER_IDENTICAL_SIZE_PROPERTIES = {"height", "width"}
+HOVER_FALLBACK_ACCEPTED = {"verified", "static-verified"}
+accepted_identical: list[dict[str, Any]] = []
+
+
+def _load_json_value(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def identical_hover_acceptance(
+    name: str,
+    trigger: str,
+    idle_path: str | None,
+    active_path: str | None,
+) -> dict[str, Any] | None:
+    if trigger not in ("hover", "css-hover") or not idle_path or not active_path:
+        return None
+    if idle_path == active_path:
+        return None
+    spec = _load_json_value(transition_spec_path)
+    if not isinstance(spec, dict):
+        return None
+    entries = spec.get("transitions") or spec.get("entries") or []
+    if not isinstance(entries, list):
+        return None
+    bound = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("reference_frames") == [idle_path, active_path]
+    ]
+    if len(bound) != 1:
+        return None
+    entry = bound[0]
+    spec_id = entry.get("id")
+    animation = entry.get("animation")
+    if (
+        not isinstance(spec_id, str)
+        or not spec_id
+        or entry.get("trigger") not in ("hover", "css-hover")
+        or not isinstance(animation, dict)
+        or animation.get("pixelCorroborated") is not False
+    ):
+        return None
+    changed = animation.get("changedProperties")
+    if (
+        not isinstance(changed, list)
+        or not changed
+        or not all(isinstance(item, str) for item in changed)
+        or "renderedPixels" in changed
+    ):
+        return None
+    size_changes = sorted(HOVER_IDENTICAL_SIZE_PROPERTIES.intersection(changed))
+    before = animation.get("from")
+    after = animation.get("to")
+    if not size_changes or not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    for prop in size_changes:
+        if not before.get(prop) or not after.get(prop) or before.get(prop) == after.get(prop):
+            return None
+    fallback_path = ref_dir / "hover-fallback.json"
+    fallback = _load_json_value(fallback_path)
+    if not isinstance(fallback, dict) or not isinstance(fallback.get("entries"), list):
+        return None
+    statuses = [
+        item.get("status")
+        for item in fallback["entries"]
+        if isinstance(item, dict) and item.get("id") == spec_id
+    ]
+    if len(statuses) != 1 or statuses[0] not in HOVER_FALLBACK_ACCEPTED:
+        return None
+    size_text = ", ".join(f"{prop} {before[prop]} -> {after[prop]}" for prop in size_changes)
+    return {
+        "region": name,
+        "triggerType": trigger,
+        "states": ["idle", "active"],
+        "specId": spec_id,
+        "changedProperties": changed,
+        "sizeChange": {prop: [before[prop], after[prop]] for prop in size_changes},
+        "outsideBoxChange": animation.get("outsideBoxChange") or [],
+        "hoverFallbackStatus": statuses[0],
+        "hoverFallbackSha256": sha256(fallback_path.read_bytes()).hexdigest(),
+        "reason": (
+            "identical idle/active rasters accepted: the capture crops the idle "
+            "border box and transition-spec " + spec_id + " records "
+            "pixelCorroborated=false with a measured size change (" + size_text
+            + ") outside that box; hover-fallback entry " + spec_id + " is "
+            + str(statuses[0])
+        ),
+    }
+
+
 if transition_spec_path.is_file():
     try:
         transition_spec = json.loads(transition_spec_path.read_text(encoding="utf-8"))
@@ -376,12 +481,23 @@ for index, region in enumerate(regions):
         if comparison_pair and all(state in raster_digests for state in comparison_pair):
             first, second = comparison_pair
             if raster_digests[first] == raster_digests[second]:
-                record_identical(
+                # Modified by IMSsensory (fork): latka 63 (IMSsensory) - see
+                # identical_hover_acceptance.
+                accepted = identical_hover_acceptance(
                     name,
                     trigger,
-                    [first, second],
-                    "required state rasters are identical",
+                    raster_paths.get(first),
+                    raster_paths.get(second),
                 )
+                if accepted is not None:
+                    accepted_identical.append(accepted)
+                else:
+                    record_identical(
+                        name,
+                        trigger,
+                        [first, second],
+                        "required state rasters are identical",
+                    )
 
     if trigger == "scroll-driven" and (
         "replayTrack" in artifacts or "replayTrackManifest" in artifacts
@@ -435,6 +551,9 @@ payload = {
     "missingArtifacts": missing,
     "rule": "Every regions.json triggerType entry must enumerate explicit ref capture artifacts; downstream generation must not infer transition evidence from trigger names alone.",
 }
+if accepted_identical:
+    # Modified by IMSsensory (fork): latka 63 (IMSsensory).
+    payload["acceptedIdenticalRasters"] = accepted_identical
 if not regions:
     payload["reason"] = "no triggerType regions"
 write(payload, 1 if missing else 0)
