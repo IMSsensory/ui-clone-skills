@@ -88,12 +88,33 @@ import sys
 
 entry = json.loads(sys.argv[1])
 selectors = json.dumps(entry.get("selectors") or [])
+# fork patch 56: the spec descendant that actually moves (may be empty).
+affected = json.dumps(str(entry.get("affectedTarget") or ""))
 
 # NOTE: no backslash regexes — agent-browser eval applies one unescape pass;
 # the visible-identity lib is prepended at eval time by the shell.
 print(
     """(async () => {
   const sels = %s;
+  // fork patch 56: snapshot the affected descendant (spec affectedTarget)
+  // of the resolved anchor so a hover that moves a CHILD (a:hover svg) is
+  // measured where it happens; animationName catches a hover-started
+  // @keyframes transform that the computed transform alone may not show.
+  const affectedSel = %s;
+  const affectedOf = (root) => {
+    if (!affectedSel || !root) return null;
+    let set = [];
+    try { set = Array.from(document.querySelectorAll(affectedSel)); } catch (e) { return null; }
+    return set.find(n => root.contains(n)) || set.find(n => n.contains(root)) || null;
+  };
+  const snapAffected = (root) => {
+    const a = affectedOf(root);
+    if (!a) return null;
+    const ar = a.getBoundingClientRect();
+    const ac = getComputedStyle(a);
+    return { width: ar.width, height: ar.height, transform: ac.transform,
+             animationName: ac.animationName, opacity: parseFloat(ac.opacity) };
+  };
   const wait = ms => new Promise(r => setTimeout(r, ms));
   // batch-11 ITEM 3: scroll-revealed hover targets (framer whileHover handlers on
   // elements unmounted/off-screen at scroll-top 0) are not reachable at idle.
@@ -235,8 +256,9 @@ print(
   const snap = () => {
     const r = el.getBoundingClientRect();
     const c = getComputedStyle(el);
-    return { width: r.width, bg: c.backgroundColor, color: c.color,
-             opacity: parseFloat(c.opacity), transform: c.transform };
+    return { width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
+             opacity: parseFloat(c.opacity), transform: c.transform,
+             animationName: c.animationName, affected: snapAffected(el) };
   };
   const before = snap();
   const targets = [el];
@@ -275,7 +297,7 @@ print(
                  || __hr.right <= 0 || __hr.left >= window.innerWidth
                  || __hr.width <= 0 || __hr.height <= 0);
   return JSON.stringify({ found: true, cssHoverProps: cssProps, before: before, after: after, offScreen: __off });
-})()""" % (selectors,)
+})()""" % (selectors, affected)
 )
 PY
       # L-MEA-13 class: macOS mktemp needs TRAILING Xs — create then rename.
@@ -324,9 +346,30 @@ import sys
 
 entry = json.loads(sys.argv[1])
 selectors = json.dumps(entry.get("selectors") or [])
+# fork patch 56: the spec descendant that actually moves (may be empty).
+affected = json.dumps(str(entry.get("affectedTarget") or ""))
 print(
     """(() => {
   const sels = %s;
+  // fork patch 56: snapshot the affected descendant (spec affectedTarget)
+  // of the resolved anchor so a hover that moves a CHILD (a:hover svg) is
+  // measured where it happens; animationName catches a hover-started
+  // @keyframes transform that the computed transform alone may not show.
+  const affectedSel = %s;
+  const affectedOf = (root) => {
+    if (!affectedSel || !root) return null;
+    let set = [];
+    try { set = Array.from(document.querySelectorAll(affectedSel)); } catch (e) { return null; }
+    return set.find(n => root.contains(n)) || set.find(n => n.contains(root)) || null;
+  };
+  const snapAffected = (root) => {
+    const a = affectedOf(root);
+    if (!a) return null;
+    const ar = a.getBoundingClientRect();
+    const ac = getComputedStyle(a);
+    return { width: ar.width, height: ar.height, transform: ac.transform,
+             animationName: ac.animationName, opacity: parseFloat(ac.opacity) };
+  };
   // batch-11 ITEM 3: same scroll-into-view + below-fold resolution as the
   // synthetic probe so the forced (CDP) hover end-state can also be measured for
   // a scroll-revealed size-expansion target.
@@ -388,9 +431,10 @@ print(
   if (!el) return JSON.stringify({});
   const r = el.getBoundingClientRect();
   const c = getComputedStyle(el);
-  return JSON.stringify({ width: r.width, bg: c.backgroundColor, color: c.color,
-                          opacity: parseFloat(c.opacity), transform: c.transform });
-})()""" % (selectors,)
+  return JSON.stringify({ width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
+                          opacity: parseFloat(c.opacity), transform: c.transform,
+                          animationName: c.animationName, affected: snapAffected(el) });
+})()""" % (selectors, affected)
 )
 PY
         # L-MEA-13 class: macOS mktemp needs TRAILING Xs — create then rename.

@@ -689,3 +689,127 @@ def test_hover_state_compare_probes_unconditionally() -> None:
     text = script.read_text(encoding="utf-8")
     assert "UI_CLONE_HOVER_MEASURED_FILE" in text
     assert 'if [ "$RUN_COUNT" -eq 0 ]; then\n  # Review-1 honesty pattern' not in text
+
+
+# ── fork patch 56 (IMSsensory): size proof on both axes, one whole pixel counts;
+# transform proof on the affected descendant and on a hover-started animation ──
+# Measured on es15: .button--text grows 18.75 -> 19.75 px in HEIGHT only (width
+# 199.406 px in both states) and .footer__items a:hover .fi__text svg starts
+# `animation: bounce` while the anchor's own transform stays "none" on the
+# reference as well. Both entries failed on the width-only / transform-name-only
+# proof although the implementation matched the reference instance by instance.
+
+
+def test_plan_carries_affected_target(tmp_path: Path) -> None:
+    (tmp_path / "transition-spec.json").write_text(json.dumps({"transitions": [
+        {"id": "09", "trigger": "hover", "target": ".footer__items a",
+         "animation": {"property": "transform"},
+         "affectedTarget": ".footer__items a .fi__text svg"},
+        {"id": "03", "trigger": "hover", "target": ".button--text",
+         "animation": {"property": "height"}},
+    ]}), encoding="utf-8")
+    plans = {p["id"]: p for p in build_plan(tmp_path)}
+    assert plans["09"]["affectedTarget"] == ".footer__items a .fi__text svg"
+    assert "affectedTarget" not in plans["03"]
+
+
+def _box_sample(*, w: float, h: float) -> dict:
+    s = _sample(found=True, width_before=w, width_after=w)
+    s["before"]["height"] = h
+    s["after"]["height"] = h
+    return s
+
+
+def test_one_px_height_growth_under_forced_hover_verifies() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    s = _box_sample(w=199.406, h=18.75)
+    s["forcedHover"] = dict(s["before"], height=19.75)
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "verified", verdict
+
+
+def test_one_px_height_growth_via_events_verifies() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    s = _box_sample(w=199.406, h=18.75)
+    s["after"]["height"] = 19.75
+    assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+def test_sub_pixel_height_jitter_under_forced_hover_still_fails() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    s = _box_sample(w=199.406, h=18.75)
+    s["forcedHover"] = dict(s["before"], height=19.15)
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "fail", verdict
+
+
+def test_dropped_height_change_under_forced_hover_still_fails() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    s = _box_sample(w=199.406, h=18.75)
+    s["forcedHover"] = dict(s["before"])
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_legacy_width_only_forced_sample_still_requires_more_than_jitter() -> None:
+    # pre-56 samples have no height; a 0.5 px width wobble is still not growth
+    entry = {"id": "x", "selectors": [".nav_label_container"], "channels": ["size"]}
+    verdict = evaluate_entry(
+        entry, _size_sample(width_before=0.0, forced_width=0.5, css_props=["width: auto"])
+    )
+    assert verdict["status"] == "fail", verdict
+
+
+_SVG_IDLE = {"width": 16.0, "height": 16.0, "transform": "none",
+             "animationName": "none", "opacity": 1.0}
+
+
+def _footer_sample() -> dict:
+    s = _sample(found=True, width_before=534.0, width_after=534.0)
+    s["before"]["animationName"] = "none"
+    s["after"]["animationName"] = "none"
+    s["before"]["affected"] = dict(_SVG_IDLE)
+    s["after"]["affected"] = dict(_SVG_IDLE)
+    return s
+
+
+def test_hover_started_animation_on_affected_descendant_verifies_transform() -> None:
+    entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"],
+             "affectedTarget": ".footer__items a .fi__text svg"}
+    s = _footer_sample()
+    s["forcedHover"] = dict(s["before"], affected=dict(_SVG_IDLE, animationName="bounce"))
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "verified", verdict
+
+
+def test_affected_descendant_transform_change_under_forced_hover_verifies() -> None:
+    entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
+    s = _footer_sample()
+    s["forcedHover"] = dict(
+        s["before"], affected=dict(_SVG_IDLE, transform="matrix(1, 0, 0, 1, 1.97428, 0)")
+    )
+    assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+def test_anchor_animation_started_via_events_verifies_transform() -> None:
+    entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
+    s = _footer_sample()
+    s["after"]["animationName"] = "bounce"
+    assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+def test_affected_descendant_unchanged_under_forced_hover_still_fails() -> None:
+    # detection guard: a real hover that moves nothing on anchor or child, and no
+    # covering :hover rule, is still absence of the declared transform hover
+    entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
+    s = _footer_sample()
+    s["forcedHover"] = dict(s["before"], affected=dict(_SVG_IDLE))
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "fail", verdict
+
+
+def test_hover_animation_rule_statically_covers_transform() -> None:
+    entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
+    s = _footer_sample()
+    s["cssHoverProps"] = ["animation: 2s ease 0s infinite normal none running bounce"]
+    assert evaluate_entry(entry, s)["status"] == "static-verified"
+

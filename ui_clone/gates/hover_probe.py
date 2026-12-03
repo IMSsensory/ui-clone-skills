@@ -38,6 +38,10 @@ from pathlib import Path
 from typing import Any
 
 SIZE_DELTA_PX = 1.0
+# fork patch 56 (IMSsensory): a delta of one whole CSS pixel on either box
+# axis counts as a size change (a 1 px border-bottom is a real hover paint);
+# sub-pixel layout jitter stays below the unchanged 1.0 px threshold.
+SIZE_DELTA_EPS = 1e-6
 OPACITY_DELTA = 0.05
 
 # A state-flag-gated width reveal serialised into a hoverSizeExpansions entry's
@@ -74,7 +78,10 @@ _CHANNEL_PROPS = {
     "size": ("width", "max-width", "maxwidth", "height", "padding", "gap"),
     "color": ("background", "color", "border", "fill", "stroke"),
     "opacity": ("opacity",),
-    "transform": ("transform", "scale", "translate", "rotate"),
+    # fork patch 56: a :hover rule that STARTS a CSS animation moves the node
+    # through @keyframes transform; the name key covers the transform channel
+    # on the static path, the forced-hover snapshot proves it live.
+    "transform": ("transform", "scale", "translate", "rotate", "animation"),
 }
 
 
@@ -112,14 +119,18 @@ def build_plan(ref_dir: Path) -> list[dict[str, Any]]:
             s.strip() for s in str(entry.get("target") or "").split(",") if s.strip()
         ]
         if selectors and channels:
-            plans.append(
-                {
-                    "id": str(entry.get("id") or "hover-entry"),
-                    "selectors": selectors,
-                    "channels": channels,
-                    "source": "transition-spec",
-                }
-            )
+            plan: dict[str, Any] = {
+                "id": str(entry.get("id") or "hover-entry"),
+                "selectors": selectors,
+                "channels": channels,
+                "source": "transition-spec",
+            }
+            # fork patch 56: the spec may name the descendant that actually
+            # moves (a:hover .fi__text svg); the probe snapshots it too.
+            affected = str(entry.get("affectedTarget") or "").strip()
+            if affected:
+                plan["affectedTarget"] = affected
+            plans.append(plan)
 
     try:
         extraction = json.loads(
@@ -197,12 +208,41 @@ def build_plan(ref_dir: Path) -> list[dict[str, Any]]:
     return plans
 
 
+def _rect_grew(before: dict, after: dict) -> bool:
+    """fork patch 56: size delta on the larger of the two box axes.
+
+    Legacy samples carry no height (treated as 0 on both sides, so the
+    width-only behaviour is unchanged for them)."""
+    try:
+        dw = abs(float(after.get("width") or 0) - float(before.get("width") or 0))
+        dh = abs(float(after.get("height") or 0) - float(before.get("height") or 0))
+    except (TypeError, ValueError):
+        return False
+    return max(dw, dh) + SIZE_DELTA_EPS >= SIZE_DELTA_PX
+
+
+def _animation_started(before: dict, after: dict) -> bool:
+    """fork patch 56: computed animation-name goes from none to a name."""
+    b = str(before.get("animationName") or "none").strip().lower()
+    a = str(after.get("animationName") or "none").strip().lower()
+    return a not in ("", "none") and a != b
+
+
+def _affected_moved(before: dict, after: dict) -> bool:
+    """fork patch 56: the affected descendant (spec affectedTarget) changed
+    transform or started an animation between the two snapshots."""
+    b = before.get("affected")
+    a = after.get("affected")
+    if not isinstance(b, dict) or not isinstance(a, dict):
+        return False
+    if str(b.get("transform")) != str(a.get("transform")):
+        return True
+    return _animation_started(b, a)
+
+
 def _delta(channel: str, before: dict, after: dict) -> bool:
     if channel == "size":
-        try:
-            return abs(float(after.get("width") or 0) - float(before.get("width") or 0)) > SIZE_DELTA_PX
-        except (TypeError, ValueError):
-            return False
+        return _rect_grew(before, after)
     if channel == "color":
         return (
             str(before.get("bg")) != str(after.get("bg"))
@@ -215,6 +255,10 @@ def _delta(channel: str, before: dict, after: dict) -> bool:
             return False
     if channel == "transform":
         if str(before.get("transform")) != str(after.get("transform")):
+            return True
+        # fork patch 56: a hover-started animation on the anchor, or any
+        # transform/animation change on the affected descendant, is a delta.
+        if _animation_started(before, after) or _affected_moved(before, after):
             return True
         # batch-12 ITEM 6: a framer whileHover scale applied to an ANCESTOR
         # (e.g. a motion.button wrapping the probed img) leaves the probed
@@ -335,19 +379,21 @@ def evaluate_entry(
     forced: dict[str, Any] = forced_raw if isinstance(forced_raw, dict) else {}
 
     def _forced_grew() -> bool:
-        try:
-            return (
-                float(forced.get("width") or 0) - float(before.get("width") or 0)
-                > SIZE_DELTA_PX
-            )
-        except (TypeError, ValueError):
-            return False
+        # fork patch 56: either axis, one whole pixel counts.
+        return bool(forced) and _rect_grew(before, forced)
 
     def _channel_status(c: str) -> str:
         if _delta(c, before, after):
             return "verified"
         if c == "size" and forced:
             return "verified" if _forced_grew() else "fail"
+        # fork patch 56: a REAL (forced) hover that changes the anchor's or the
+        # affected descendant's transform, or starts an animation on either,
+        # proves the transform channel. Not authoritative on absence: a
+        # transition may still be mid-flight at snapshot time, so the static
+        # path below keeps deciding when nothing moved yet.
+        if c == "transform" and forced and _delta("transform", before, forced):
+            return "verified"
         return "static" if _css_covers(c, css_props) else "fail"
 
     pairs = [(c, _channel_status(c)) for c in channels] if channels else []
