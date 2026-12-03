@@ -244,12 +244,23 @@ for check in plan.get("requiredChecks", []):
 # runtime-proof.json / transition-proof.json stale-failed while later rows
 # have already produced the missing source artifacts.
 ROLLUP_BASENAMES = {"runtime-proof-rollup.sh", "transition-proof-rollup.sh"}
+# Modified by IMSsensory (fork): latka 70 - capture-artifact-inventory reads
+# hover-fallback.json (latka 63/67), which hover-state-compare writes through
+# hover-fallback-probe.sh. It joins this ordering-only tail (after every normal
+# row, before the rollups) instead of gaining a dependsOn edge: a deps edge
+# would SKIPPED_DEP the inventory whenever hover-state-compare fails, but the
+# hover fallback is optional evidence and the other inventory checks are
+# independent of it (es22: inventory ran before hover-state-compare).
+LATE_FILE_IO_IDS = {"capture-artifact-inventory"}
 normal_rows = []
+late_rows = []
 rollup_rows = []
 for row in dispatch_rows:
     row_script_path = row[2]
     if row_script_path and Path(row_script_path).name in ROLLUP_BASENAMES:
         rollup_rows.append(row)
+    elif row[1] in LATE_FILE_IO_IDS:
+        late_rows.append(row)
     else:
         normal_rows.append(row)
 
@@ -364,9 +375,10 @@ matched_state_consumers = {
     "video-motion-compare", "hover-state-compare",
     "click-state-compare", "transition-compare", "scroll-anim-temporal",
 }
-present_ids = {row[1] for row in normal_rows + rollup_rows}
+# Modified by IMSsensory (fork): latka 70 - late_rows between normal and rollups.
+present_ids = {row[1] for row in normal_rows + late_rows + rollup_rows}
 ordered_rows = []
-for row in normal_rows + rollup_rows:
+for row in normal_rows + late_rows + rollup_rows:
     required = set()
     if row[1] in content_prerequisites:
         required = render_prerequisites

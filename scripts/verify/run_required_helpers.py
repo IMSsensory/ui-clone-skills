@@ -249,6 +249,45 @@ def section_compare_reusable(ref_dir_name: str, artifact_name: str) -> bool:
     return True
 
 
+# Modified by IMSsensory (fork): latka 70 - declared inputs absent from disk.
+# The input hash and the mtime sweep both iterate only files that exist, so a
+# declared input that was never written (or was deleted before a sidecar was
+# seeded) cannot make a cached row stale. A declared pattern without glob
+# characters names one file (brace alternatives: any one of them); when none
+# of its alternatives is a regular file under its side root it is missing.
+# Documented-optional globs (OPTIONAL_INPUT_GLOBS) are absent by default and
+# are never reported. Glob patterns that match nothing are left to the hash
+# policy (a side that matches nothing at all is already UNAVAILABLE).
+_LATKA70_GLOB_CHARS = frozenset("*?[")
+
+
+def missing_declared_inputs(
+    impl_root_name: str, ref_dir_name: str, check_id: str
+) -> list[str]:
+    from ui_clone import check_inputs
+
+    spec = check_inputs.get_check_inputs(check_id)
+    if spec is None:
+        return []
+    missing: list[str] = []
+    for side, root_name, globs in (
+        ("impl", impl_root_name, spec.impl),
+        ("ref", ref_dir_name, spec.ref),
+    ):
+        if not globs or not root_name:
+            continue
+        root = Path(root_name)
+        for raw in globs:
+            if raw in check_inputs.OPTIONAL_INPUT_GLOBS:
+                continue
+            alternatives = check_inputs._expand_braces(raw)
+            if any(ch in _LATKA70_GLOB_CHARS for alt in alternatives for ch in alt):
+                continue
+            if not any((root / alt).is_file() for alt in alternatives):
+                missing.append(f"{side}/{raw}")
+    return missing
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_name = None
@@ -331,6 +370,10 @@ def main(argv: list[str]) -> int:
         return 0 if section_compare_reusable(*args) else 1
     if command == "persist-impl-binding" and len(args) == 2:
         return 0 if persist_impl_binding(*args) else 1
+    # Modified by IMSsensory (fork): latka 70 - missing declared inputs.
+    if command == "missing-declared-inputs" and len(args) == 3:
+        print(", ".join(missing_declared_inputs(*args)))
+        return 0
     return 2
 
 

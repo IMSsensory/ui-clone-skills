@@ -11,6 +11,13 @@ measured on a 5-row running median of the amplitude with a 0.20 band, and the
 arc delta must pass at bands 0.17, 0.20 and 0.23. The es18 tests replay the
 amplitude series measured on the live es18 recording (latka 58 declined it:
 raw 10% arcs ref 50 / impl 70) and derived fixtures that must still fail.
+
+Modified by IMSsensory (fork): latka 71 (IMSsensory). The verdict now rests on
+the first passage of the filtered amplitude through 0.83 / 0.80 / 0.77 of the
+hover step plus a late-change guard (0.25 of step from passage + max_delta),
+written as schemaVersion 3. Every negative above still declines; the latka 71
+tests replay the real series of every recording (tests/fixtures/noise-arc) and
+add late-repaint and half-tempo negatives built on them.
 """
 
 from __future__ import annotations
@@ -345,7 +352,9 @@ def test_latka60_es18_recording_settles_equally_and_is_provisional(tmp_path: Pat
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert payload["schemaVersion"] == 2
+    # Modified by IMSsensory (fork): latka 71 - schemaVersion 3 keeps every
+    # version 2 key; the values below are the latka 60 settling readout.
+    assert payload["schemaVersion"] == 3
     assert payload["status"] == "provisional"
     assert ES18_SCHEMA_V1_KEYS <= set(payload)
     sides = _sides(payload)
@@ -513,3 +522,191 @@ def test_latka65_side_with_one_change_point_is_declined(tmp_path: Path) -> None:
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "strict arc is 0" in proc.stdout
     assert payload == {}
+
+
+# Modified by IMSsensory (fork): latka 71 - real amplitude series of every
+# recording of `.utility a` (tests/fixtures/noise-arc/esNN_a_{ref,impl}.json:
+# 300 floats, the function's own computation with padding 12, plus the strict
+# change points of that run). Each one must read provisional on the first
+# passage + late guard. Expected finish deltas per recording, measured
+# 2026-12-03 (es23 replayed the es18 ref video: its ref series is identical);
+# a recording added later (es24 and on) only has to be provisional.
+FIXTURES = ROOT / "tests" / "fixtures" / "noise-arc"
+LATKA71_EXPECTED_FINISH_DELTAS = {
+    "es17": [2, 2, 2],
+    "es18": [4, 2, 10],
+    "es22": [4, 0, 0],
+    "es23": [10, 8, 8],
+}
+SCHEMA_V2_KEYS = ES18_SCHEMA_V1_KEYS | {
+    "method", "filterRows", "bandSpread", "bands", "tolerances", "deltas",
+    "worstMargin", "rawBand", "rawTolerance", "rawDelta",
+}
+SIDE_V2_KEYS = ES18_SIDE_V1_KEYS | {
+    "settleFrameBandLow", "settleFrameBandHigh", "noiseArcBandLow",
+    "noiseArcBandHigh", "rawSettleFrame", "rawNoiseArc", "rawTrimmedResidueOfStep",
+}
+SCHEMA_V3_NEW_KEYS = {
+    "decidingMethod", "bandSweepStatus", "passageLevels", "lateGuard",
+    "lateWindowOffset", "finishTolerances", "finishDeltas", "finishDelta",
+    "finishWorstMargin",
+}
+SIDE_V3_NEW_KEYS = {
+    "passageFrame", "passageFrameBandLow", "passageFrameBandHigh",
+    "lateWindowStart", "lateWindowPeakOfStep", "lateChangeEnd", "finishFrame",
+    "finishArc", "finishArcBandLow", "finishArcBandHigh",
+}
+
+
+def _recordings() -> list[str]:
+    return sorted(path.name[: -len("_a_ref.json")] for path in FIXTURES.glob("es*_a_ref.json"))
+
+
+def _fixture(recording: str, side: str) -> tuple[np.ndarray, tuple[int, int]]:
+    data = json.loads((FIXTURES / f"{recording}_a_{side}.json").read_text(encoding="utf-8"))
+    series = [float(value) for value in data["series"]]
+    assert len(series) == FRAMES
+    return np.asarray([0.0] + series), (int(data["firstChange"]), int(data["strictLastChange"]))
+
+
+def _run_fixture(tmp_path: Path, recording: str, ref=None, impl=None):
+    ref_curve, ref_marks = _fixture(recording, "ref")
+    impl_curve, impl_marks = _fixture(recording, "impl")
+    return _run(
+        tmp_path,
+        ref_curve if ref is None else ref,
+        impl_curve if impl is None else impl,
+        ref_marks,
+        impl_marks,
+        writer=_write_exact_frames,
+    )
+
+
+def _half_tempo(curve: np.ndarray, first: int) -> np.ndarray:
+    stretched = curve.copy()
+    for frame in range(first, FRAMES + 1):
+        stretched[frame] = curve[first + (frame - first) // 2]
+    return stretched
+
+
+def test_latka71_fixtures_cover_the_measured_recordings() -> None:
+    assert {"es17", "es18", "es22", "es23"} <= set(_recordings())
+    for recording in _recordings():
+        for side in ("ref", "impl"):
+            _, marks = _fixture(recording, side)
+            assert 2 <= marks[0] < marks[1] <= FRAMES
+
+
+@needs_python_imaging
+@pytest.mark.parametrize("recording", _recordings())
+def test_latka71_real_recording_is_provisional(tmp_path: Path, recording: str) -> None:
+    proc, payload = _run_fixture(tmp_path, recording)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["schemaVersion"] == 3
+    assert payload["status"] == "provisional"
+    assert payload["decidingMethod"] == "first-passage-late-guard"
+    assert SCHEMA_V2_KEYS | SCHEMA_V3_NEW_KEYS <= set(payload)
+    for side in _sides(payload).values():
+        assert SIDE_V2_KEYS | SIDE_V3_NEW_KEYS <= set(side)
+        assert side["lateChangeEnd"] is None
+        assert side["lateWindowPeakOfStep"] < payload["lateGuard"]
+    assert payload["passageLevels"] == [0.83, 0.8, 0.77]
+    assert payload["finishTolerances"] == payload["tolerances"] == [14, 14, 13]
+    assert payload["finishWorstMargin"] >= 3
+    if recording in LATKA71_EXPECTED_FINISH_DELTAS:
+        assert payload["finishDeltas"] == LATKA71_EXPECTED_FINISH_DELTAS[recording]
+    assert "first passage 0.83/0.80/0.77 of step (latka 71, decides)" in proc.stdout
+
+
+@needs_python_imaging
+def test_latka71_es22_backward_settling_declined_it_and_first_passage_does_not(
+    tmp_path: Path,
+) -> None:
+    # es22 live run: latka 60 declined on deltas 40/16/16. ref regressed to
+    # 0.35 of its step at f-063..074 right after its first passage (f-059),
+    # impl crept to 0.19 at f-103..114; neither reaches the late window.
+    proc, payload = _run_fixture(tmp_path, "es22")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["bandSweepStatus"] == "declined"
+    assert payload["deltas"] == [40, 16, 16]
+    sides = _sides(payload)
+    assert sides["ref"]["settleFrame"] == 75
+    assert sides["ref"]["passageFrame"] == sides["impl"]["passageFrame"] == 59
+    assert sides["ref"]["lateWindowStart"] == 59 + 18
+    assert 0.17 < sides["impl"]["lateWindowPeakOfStep"] < 0.20
+
+
+@needs_python_imaging
+def test_latka71_es22_real_late_repaint_is_declined(tmp_path: Path) -> None:
+    # A real repaint of 40% of impl's step for two 10fps samples (12 rows).
+    impl, _ = _fixture("es22", "impl")
+    impl[150:162] -= 0.4 * 9.172
+
+    proc, payload = _run_fixture(tmp_path, "es22", impl=impl)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    impl_side = _sides(payload)["impl"]
+    assert impl_side["lateChangeEnd"] == 162
+    assert impl_side["finishFrame"] == 162
+    assert "impl late change above 0.25 of step until f-162" in proc.stdout
+    assert "settling arcs differ" in proc.stdout
+
+
+@needs_python_imaging
+def test_latka71_es18_repaint_just_inside_the_late_window_is_declined(tmp_path: Path) -> None:
+    # impl's first passage is f-059, so the late window opens at f-077; a 40%
+    # repaint at f-080..091 is the earliest one the guard must still catch.
+    impl, _ = _fixture("es18", "impl")
+    impl[80:92] -= 0.4 * 9.01
+
+    proc, payload = _run_fixture(tmp_path, "es18", impl=impl)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    impl_side = _sides(payload)["impl"]
+    assert impl_side["lateWindowStart"] == 77
+    assert impl_side["lateChangeEnd"] == 92
+    assert payload["finishDelta"] > payload["tolerance"]
+
+
+@needs_python_imaging
+def test_latka71_es22_ref_regression_reaching_the_late_window_is_declined(
+    tmp_path: Path,
+) -> None:
+    # The es22 ref regression (0.35 of step from f-063) is exempt only because
+    # it ends at f-074, before passage + max_delta (f-077). Held to f-086 it
+    # crosses into the late window and ends ref's arc after it.
+    ref, _ = _fixture("es22", "ref")
+    ref[63:87] = ref[70]
+
+    proc, payload = _run_fixture(tmp_path, "es22", ref=ref)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    ref_side = _sides(payload)["ref"]
+    assert ref_side["passageFrame"] == 59
+    assert ref_side["lateChangeEnd"] == 87
+    assert payload["finishDelta"] > payload["tolerance"]
+    assert "ref late change" in proc.stdout
+
+
+@needs_python_imaging
+@pytest.mark.parametrize("recording", ["es17", "es22"])
+def test_latka71_impl_at_half_tempo_is_declined(tmp_path: Path, recording: str) -> None:
+    # The es18 half-tempo case is test_latka60_es18_with_impl_ramp_stretched_twice.
+    impl, marks = _fixture(recording, "impl")
+
+    proc, payload = _run_fixture(tmp_path, recording, impl=_half_tempo(impl, marks[0]))
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert payload["finishDelta"] > payload["tolerance"]
+    assert "settling arcs differ" in proc.stdout
+
+
+def test_latka71_constants() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD="0.25"\n' in script
+    # The guard must sit above the widest swept band (0.20 + 0.03).
+    assert script.count('"$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" <<\'PY\'') == 1

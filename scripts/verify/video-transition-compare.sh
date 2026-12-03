@@ -140,6 +140,15 @@ VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS="5"
 VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND="0.10"
 # Minimum settled hover step per side, of 255 (es17: ref 9.21, impl 9.12).
 VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"
+# Modified by IMSsensory (fork): latka 71 - late-change guard, of the hover
+# step, on the median-filtered deviation from the settled level, applied from
+# the first passage through 0.80 + max_delta up to the strict last change.
+# Measured post-passage peaks in that window: es22 impl 0.195 (creep at
+# f-103..114), es22 ref 0.145, es18 ref 0.120, es17 impl 0.086, es23 impl
+# 0.072. A real 40% repaint reads 0.33..0.42 of step, because it starts from a
+# residue level up to 0.09 of step above the settled median. 0.25 sits
+# between the two.
+VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD="0.25"
 # Independent 10fps WebM encodes can emit an isolated keyframe-residue change
 # long after a CSS hover arc has settled. Keep the first continuous action-era
 # cluster; a real long transition keeps producing adjacent 10fps source
@@ -3016,12 +3025,29 @@ PY
 # arc_timing_verdict hard-fails a side with no detected motion arc. The settling
 # frame never passes the strict last change, so such a side read noise arc 0
 # and could read provisional against a short real ref arc.
+# Modified by IMSsensory (fork): latka 71 - the verdict now rests on the FIRST
+# PASSAGE of the filtered amplitude through 1 - band of the hover step
+# (0.83 / 0.80 / 0.77) plus a late-change guard, not on the backward settling
+# scan. Measured on four recordings of the same page (es17, es18, es22, es23
+# `.utility a`; es23 replayed the es18 ref video, so 3 ref and 4 impl
+# samples): the backward scan reads every post-ramp wobble as late settling,
+# so es22 declined (ref regressed to 0.35 of step for 12 rows right after
+# reaching 0.84 at f-059; impl crept to 0.19 at f-103..114), while the first
+# passage through 0.80 gave ref - impl deltas -2 / 2 / 0 / 8 frames. A
+# filtered deviation above LATE_GUARD of the step (0.25) from passage +
+# max_delta up to the strict last change is a late change: the side's arc then
+# ends after it, so a real 40% repaint (reads 0.33..0.42 of step) still keeps
+# the arc long. A change that ends within max_delta of the passage moves the
+# arc by less than the author's own arc tolerance and is left to the passage.
+# The latka 60 settling fields stay in target-noise-arc.json (schemaVersion 3)
+# with their meaning; bandSweepStatus is what latka 60 alone would decide.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"
   local max_delta="${7:-18}" padding="${8:-0}" out_json="${9:-}"
   # Modified by IMSsensory (fork): latka 60 - three more constants: band
   # spread, median filter rows and the raw (latka 58) comparison band.
+  # Modified by IMSsensory (fork): latka 71 - plus the late-change guard.
   python3 - "$ref_dir" "$ref_first" "$ref_last" \
     "$impl_dir" "$impl_first" "$impl_last" \
     "$max_delta" "$padding" "$out_json" \
@@ -3031,7 +3057,8 @@ target_noise_arc_verdict() {
     "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_BAND_SPREAD" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS" \
-    "$VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND" <<'PY'
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" <<'PY'
 import json
 import math
 import sys
@@ -3057,6 +3084,7 @@ from PIL import Image
     band_spread_text,
     filter_rows_text,
     raw_band_text,
+    late_guard_text,
 ) = sys.argv[1:]
 
 
@@ -3076,6 +3104,8 @@ try:
     band_spread = float(band_spread_text)
     filter_rows = int(filter_rows_text)
     raw_band = float(raw_band_text)
+    # Modified by IMSsensory (fork): latka 71 - late-change guard, of step.
+    late_guard = float(late_guard_text)
     sides = (
         ("ref", Path(ref_dir), int(ref_first), int(ref_last)),
         ("impl", Path(impl_dir), int(impl_first), int(impl_last)),
@@ -3093,6 +3123,10 @@ if (
     or filter_rows % 2 == 0
     or not (0.0 < raw_band < 0.5)
 ):
+    decline("invalid constants")
+# Modified by IMSsensory (fork): latka 71 - the guard must sit above the widest
+# swept band, or it would call a settled side's in-band residue a late change.
+if not (band_fraction + band_spread < late_guard < 1.0):
     decline("invalid constants")
 bands = (band_fraction - band_spread, band_fraction, band_fraction + band_spread)
 
@@ -3133,6 +3167,17 @@ def settling_frame(deviation, first, last, band):
     return settle
 
 
+# Modified by IMSsensory (fork): latka 71 - forward scan: the first frame in
+# [first, last] at which the filtered progress (0 = pre level, 1 = settled
+# level) reaches the level; the strict last change when it never does. Later
+# wobbles cannot move it; the late-change guard below covers real repaints.
+def passage_frame(progress, first, last, level):
+    for frame in range(first, last + 1):
+        if progress[frame - 1] >= level:
+            return frame
+    return last
+
+
 measured = []
 for name, directory, first, last in sides:
     series = amplitude_series(directory)
@@ -3156,7 +3201,10 @@ for name, directory, first, last in sides:
         decline(name + " hover step %.3f below %.1f of 255" % (step, min_step))
     # Modified by IMSsensory (fork): latka 60 - settle on the filtered
     # deviation at three bands; keep latka 58's raw 10% settle for comparison.
-    deviation = np.abs(median_filtered(series, filter_rows) - settled_level) / step
+    # Modified by IMSsensory (fork): latka 71 - the filtered series is kept
+    # for the first-passage progress below; the deviation is unchanged.
+    filtered = median_filtered(series, filter_rows)
+    deviation = np.abs(filtered - settled_level) / step
     raw_deviation = np.abs(series - settled_level) / step
     settle_low, settle, settle_high = (
         settling_frame(deviation, first, last, band) for band in bands
@@ -3164,6 +3212,22 @@ for name, directory, first, last in sides:
     raw_settle = settling_frame(raw_deviation, first, last, raw_band)
     residue = float(np.max(deviation[settle - 1 : last]))
     raw_residue = float(np.max(raw_deviation[raw_settle - 1 : last]))
+    # Modified by IMSsensory (fork): latka 71 - first passage through
+    # 1 - band at the three swept bands, then the late-change guard over
+    # [nominal passage + max_delta, strict last change]. A filtered deviation
+    # above late_guard there ends the side's arc after the last such frame.
+    progress = (filtered - pre_level) / (settled_level - pre_level)
+    passage_low, passage, passage_high = (
+        passage_frame(progress, first, last, 1.0 - band) for band in bands
+    )
+    late_start = passage + max_delta
+    late_window = deviation[late_start - 1 : last] if late_start <= last else deviation[:0]
+    late_peak = float(np.max(late_window)) if len(late_window) else 0.0
+    late_frames = [late_start + index for index in np.flatnonzero(late_window > late_guard)]
+    late_end = min(last, int(late_frames[-1]) + 1) if late_frames else 0
+    finish_low, finish, finish_high = (
+        max(frame, late_end) for frame in (passage_low, passage, passage_high)
+    )
     measured.append(
         {
             "side": name,
@@ -3183,6 +3247,18 @@ for name, directory, first, last in sides:
             "rawSettleFrame": raw_settle,
             "rawNoiseArc": raw_settle - first,
             "rawTrimmedResidueOfStep": round(raw_residue, 4),
+            # Modified by IMSsensory (fork): latka 71 - first passage, late
+            # guard and the resulting finish frames (these decide).
+            "passageFrame": passage,
+            "passageFrameBandLow": passage_low,
+            "passageFrameBandHigh": passage_high,
+            "lateWindowStart": late_start,
+            "lateWindowPeakOfStep": round(late_peak, 4),
+            "lateChangeEnd": late_end if late_frames else None,
+            "finishFrame": finish,
+            "finishArc": finish - first,
+            "finishArcBandLow": finish_low - first,
+            "finishArcBandHigh": finish_high - first,
         }
     )
 
@@ -3199,7 +3275,16 @@ delta = deltas[1]
 worst_margin = min(limit - value for limit, value in zip(tolerances, deltas))
 raw_tolerance = int(math.floor(max_delta * (1.0 - raw_band)))
 raw_delta = abs(ref["rawNoiseArc"] - impl["rawNoiseArc"])
-accepted = ratio >= ratio_floor and worst_margin >= 0
+# Modified by IMSsensory (fork): latka 71 - the latka 60 settling sweep is kept
+# as bandSweepStatus; the verdict is the finish (first passage + late guard)
+# delta, held at every swept band with the same floor(max_delta * (1 - band)).
+band_sweep_accepted = ratio >= ratio_floor and worst_margin >= 0
+finish_deltas = [
+    abs(ref[key] - impl[key]) for key in ("finishArcBandLow", "finishArc", "finishArcBandHigh")
+]
+finish_delta = finish_deltas[1]
+finish_worst_margin = min(limit - value for limit, value in zip(tolerances, finish_deltas))
+accepted = ratio >= ratio_floor and finish_worst_margin >= 0
 print(
     "  noise-level arc: ref %d frames (strict %d), impl %d frames (strict %d), "
     "delta %d (max %d); hover step ref %.2f / impl %.2f of 255, ratio %.3f; "
@@ -3241,12 +3326,45 @@ print(
         raw_tolerance,
     )
 )
+# Modified by IMSsensory (fork): latka 71 - the two lines above keep the
+# latka 60 readout; this one carries the measurement that decides.
+print(
+    "  noise-level arc first passage %.2f/%.2f/%.2f of step (latka 71, decides): "
+    "ref %d/%d/%d, impl %d/%d/%d frames, delta %d/%d/%d (max %d/%d/%d), worst margin %d; "
+    "late guard %.2f from passage + %d: peak ref %.3f / impl %.3f"
+    % (
+        1.0 - bands[0],
+        1.0 - bands[1],
+        1.0 - bands[2],
+        ref["finishArcBandLow"],
+        ref["finishArc"],
+        ref["finishArcBandHigh"],
+        impl["finishArcBandLow"],
+        impl["finishArc"],
+        impl["finishArcBandHigh"],
+        finish_deltas[0],
+        finish_deltas[1],
+        finish_deltas[2],
+        tolerances[0],
+        tolerances[1],
+        tolerances[2],
+        finish_worst_margin,
+        late_guard,
+        max_delta,
+        ref["lateWindowPeakOfStep"],
+        impl["lateWindowPeakOfStep"],
+    )
+)
 if out_json:
     # Modified by IMSsensory (fork): latka 60 - schemaVersion 2 keeps every
     # version 1 key; band/tolerance/delta/settleFrame/noiseArc now describe the
     # filtered nominal band, and the new keys carry the sweep and raw readout.
+    # Modified by IMSsensory (fork): latka 71 - schemaVersion 3 keeps every
+    # version 2 key with its meaning (band/delta/deltas/worstMargin describe the
+    # latka 60 settling sweep); status is the latka 71 verdict and the new keys
+    # carry the first passage, the late guard and the finish deltas.
     payload = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "status": "provisional" if accepted else "declined",
         "band": band_fraction,
         "tolerance": tolerance,
@@ -3265,30 +3383,50 @@ if out_json:
         "rawBand": raw_band,
         "rawTolerance": raw_tolerance,
         "rawDelta": raw_delta,
+        "decidingMethod": "first-passage-late-guard",
+        "bandSweepStatus": "provisional" if band_sweep_accepted else "declined",
+        "passageLevels": [round(1.0 - band, 4) for band in bands],
+        "lateGuard": late_guard,
+        "lateWindowOffset": max_delta,
+        "finishTolerances": tolerances,
+        "finishDeltas": finish_deltas,
+        "finishDelta": finish_delta,
+        "finishWorstMargin": finish_worst_margin,
     }
     with open(out_json, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
         handle.write("\n")
 if ratio < ratio_floor:
     decline("hover step ratio %.3f below %.2f" % (ratio, ratio_floor))
-if delta > tolerance:
-    decline("settling arcs differ by %d frames (>%d)" % (delta, tolerance))
+# Modified by IMSsensory (fork): latka 71 - the decline reasons now read the
+# finish deltas (first passage + late guard) instead of the settling sweep.
+late_note = "".join(
+    "; %s late change above %.2f of step until f-%d" % (side["side"], late_guard, side["lateChangeEnd"])
+    for side in measured
+    if side["lateChangeEnd"] is not None
+)
+if finish_delta > tolerance:
+    decline(
+        "settling arcs differ by %d frames (>%d) at first passage %.2f of step%s"
+        % (finish_delta, tolerance, 1.0 - bands[1], late_note)
+    )
 # Modified by IMSsensory (fork): latka 60 - a pass at the nominal band that a
 # neighbouring band overturns sits on the band edge and is declined.
-if worst_margin < 0:
+if finish_worst_margin < 0:
     decline(
-        "settling arcs differ by %d/%d/%d frames (>%d/%d/%d) across bands "
-        "%.2f/%.2f/%.2f: verdict hinges on the band edge"
+        "settling arcs differ by %d/%d/%d frames (>%d/%d/%d) across first passage "
+        "%.2f/%.2f/%.2f: verdict hinges on the band edge%s"
         % (
-            deltas[0],
-            deltas[1],
-            deltas[2],
+            finish_deltas[0],
+            finish_deltas[1],
+            finish_deltas[2],
             tolerances[0],
             tolerances[1],
             tolerances[2],
-            bands[0],
-            bands[1],
-            bands[2],
+            1.0 - bands[0],
+            1.0 - bands[1],
+            1.0 - bands[2],
+            late_note,
         )
     )
 PY

@@ -3608,3 +3608,209 @@ def test_latka69_summary_counts_no_progress_rows(tmp_path: Path) -> None:
     assert "rows:       executed 0 / cached 0 / skipped-dep 0 / no-progress 1 (of dispatched 1)" in third, (
         third + outputs[2].stderr
     )
+
+
+# Modified by IMSsensory (fork): latka 70 (IMSsensory) tests. A declared input
+# that is absent from disk forces a rerun on the mtime path; on the inputhash
+# path a deletion after the sidecar was seeded reruns through the hash, an
+# absence the producer already ran against stays certified; present inputs stay
+# cached; capture-artifact-inventory dispatches after hover-state-compare
+# without depending on it.
+def _latka70_setup(tmp_path: Path, with_fallback: bool) -> tuple[Path, Path]:
+    root, ref = _latka69_setup(tmp_path, "capture-artifact-inventory")
+    for name in ("regions.json", "section-map.json", "transition-spec.json"):
+        (ref / name).write_text("{}\n", encoding="utf-8")
+    if with_fallback:
+        (ref / "hover-fallback.json").write_text("{}\n", encoding="utf-8")
+    return root, ref
+
+
+_LATKA70_MISSING_LINE = (
+    "↻ capture-artifact-inventory: declared input missing (ref/hover-fallback.json) -> rerun"
+)
+
+
+def test_latka70_declared_input_deleted_after_seed_reruns_on_inputhash_path(
+    tmp_path: Path,
+) -> None:
+    root, ref = _latka70_setup(tmp_path, with_fallback=True)
+    first = _latka62_run(root, ref)
+    assert "▶ capture-artifact-inventory" in first.stdout, first.stdout + first.stderr
+    assert list(ref.glob(".checkhash__*.inputhash")), "sidecar must be seeded"
+    (ref / "hover-fallback.json").unlink()
+    second = _latka62_run(root, ref)
+    assert "▶ capture-artifact-inventory" in second.stdout, second.stdout + second.stderr
+    assert "↷" not in second.stdout
+    assert "rows:       executed 1 / cached 0" in second.stdout
+    assert _latka62_runs(ref) == 2
+
+
+def test_latka70_input_absent_at_seed_stays_certified_on_inputhash_path(
+    tmp_path: Path,
+) -> None:
+    root, ref = _latka70_setup(tmp_path, with_fallback=False)
+    _latka62_run(root, ref)
+    second = _latka62_run(root, ref)
+    assert "↷ capture-artifact-inventory: cached (inputhash, status=pass" in second.stdout, (
+        second.stdout + second.stderr
+    )
+    assert "↻" not in second.stdout
+    assert _latka62_runs(ref) == 1
+
+
+def test_latka70_declared_input_deleted_reruns_on_mtime_path(tmp_path: Path) -> None:
+    # es21: hover-fallback.json deleted and sidecars removed before the run.
+    root, ref = _latka70_setup(tmp_path, with_fallback=True)
+    _latka62_run(root, ref)
+    (ref / "hover-fallback.json").unlink()
+    for sidecar in ref.glob(".checkhash__*.inputhash"):
+        sidecar.unlink()
+    second = _latka62_run(root, ref)
+    assert _LATKA70_MISSING_LINE in second.stdout, second.stdout + second.stderr
+    assert "▶ capture-artifact-inventory" in second.stdout
+    assert "↷" not in second.stdout
+    assert "rows:       executed 1 / cached 0" in second.stdout
+    assert _latka62_runs(ref) == 2
+
+
+def test_latka70_never_present_declared_input_reruns_on_mtime_path(tmp_path: Path) -> None:
+    root, ref = _latka70_setup(tmp_path, with_fallback=False)
+    _latka62_run(root, ref)
+    for sidecar in ref.glob(".checkhash__*.inputhash"):
+        sidecar.unlink()
+    second = _latka62_run(root, ref)
+    assert _LATKA70_MISSING_LINE in second.stdout, second.stdout + second.stderr
+    assert "▶ capture-artifact-inventory" in second.stdout
+    assert _latka62_runs(ref) == 2
+
+
+def test_latka70_present_declared_inputs_stay_cached_on_both_paths(tmp_path: Path) -> None:
+    root, ref = _latka70_setup(tmp_path, with_fallback=True)
+    _latka62_run(root, ref)
+    second = _latka62_run(root, ref)
+    assert "↷ capture-artifact-inventory: cached (inputhash, status=pass" in second.stdout, (
+        second.stdout + second.stderr
+    )
+    for sidecar in ref.glob(".checkhash__*.inputhash"):
+        sidecar.unlink()
+    third = _latka62_run(root, ref)
+    assert "↷ capture-artifact-inventory: cached (mtime, status=pass" in third.stdout, (
+        third.stdout + third.stderr
+    )
+    assert "↻" not in second.stdout + third.stdout
+    assert _latka62_runs(ref) == 1
+
+
+def test_latka70_missing_declared_inputs_helper_skips_optional_and_globs(
+    tmp_path: Path,
+) -> None:
+    root = _project_root()
+    ref = tmp_path / "ref"
+    impl = tmp_path / "impl"
+    ref.mkdir()
+    _make_impl_root(impl)
+    helper = root / "scripts" / "verify" / "run_required_helpers.py"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root)
+
+    def missing(cid: str) -> str:
+        proc = subprocess.run(
+            [sys.executable, str(helper), "missing-declared-inputs", str(impl), str(ref), cid],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+
+    assert missing("capture-artifact-inventory") == (
+        "ref/regions.json, ref/section-map.json, ref/transition-spec.json, "
+        "ref/hover-fallback.json"
+    )
+    # asset-substitution.json is documented-optional: absence is the default.
+    assert missing("masked-region-static") == ""
+    assert missing("latka70-unregistered") == ""
+    for name in ("regions.json", "section-map.json", "transition-spec.json", "hover-fallback.json"):
+        (ref / name).write_text("{}\n", encoding="utf-8")
+    assert missing("capture-artifact-inventory") == ""
+
+
+def _latka70_order_plan(ref: Path, script: Path | None) -> None:
+    def row(cid: str, real: str, produces: str, deps: list[str]) -> dict:
+        item: dict = {"id": cid, "produces": produces, "severity": "block"}
+        if script is None:
+            item["script"] = "skills/visual-debug/scripts/" + real
+        else:
+            item["script"] = str(script)
+            item["argsRecipe"] = "{ref_dir} " + cid
+        if deps:
+            item["dependsOn"] = deps
+        return item
+
+    (ref / "verification-plan.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "requiredChecks": [
+                    row("hover-state-compare", "hover-state-compare.sh",
+                        "hover-state-compare.json", ["runtime-env"]),
+                    row("capture-artifact-inventory", "capture-artifact-inventory-check.sh",
+                        "capture-artifact-inventory.json", []),
+                    row("runtime-env", "runtime-env-check.sh", "runtime-env.json", []),
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_latka70_inventory_dispatches_after_hover_state_compare(tmp_path: Path) -> None:
+    root = _project_root()
+    ref = tmp_path / "ref"
+    impl = tmp_path / "impl"
+    ref.mkdir()
+    _make_impl_root(impl)
+    (ref / ".impl-root").write_text(str(impl) + "\n", encoding="utf-8")
+    _latka70_order_plan(ref, None)
+    env = os.environ.copy()
+    env.update({"PLUGIN_ROOT": str(root), "UI_CLONE_DISPATCH_DRY": "1",
+                "UI_CLONE_IMPL_ROOT": str(impl), "UI_CLONE_VERIFY_TIER": "quick"})
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "verify" / "run-required-checks.sh"),
+         "latka70-order", "https://example.test", "http://127.0.0.1:1", str(ref)],
+        cwd=root, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    rows = [line for line in proc.stdout.splitlines() if line.startswith("DRY|")]
+    ids = [line.split("|")[2] for line in rows]
+    assert ids.index("hover-state-compare") < ids.index("capture-artifact-inventory"), rows
+
+
+_LATKA70_ORDER_PRODUCER = """#!/usr/bin/env bash
+set -eu
+ref="$1"
+cid="$2"
+echo "$cid" >> "$ref/order"
+if [ "$cid" = "hover-state-compare" ]; then
+  printf '%s\\n' '{"status":"fail"}' > "$ref/$cid.json"
+  exit 1
+fi
+printf '%s\\n' '{"status":"pass"}' > "$ref/$cid.json"
+exit 0
+"""
+
+
+def test_latka70_inventory_runs_even_when_hover_state_compare_fails(tmp_path: Path) -> None:
+    root = _project_root()
+    ref = tmp_path / "ref"
+    impl = tmp_path / "impl"
+    ref.mkdir()
+    _make_impl_root(impl)
+    (ref / ".impl-root").write_text(str(impl) + "\n", encoding="utf-8")
+    producer = tmp_path / "latka70-producer.sh"
+    producer.write_text(_LATKA70_ORDER_PRODUCER, encoding="utf-8")
+    producer.chmod(0o755)
+    _latka70_order_plan(ref, producer)
+    proc = _latka62_run(root, ref)
+    output = proc.stdout + proc.stderr
+    assert "SKIPPED_DEP" not in output, output
+    order = (ref / "order").read_text().split()
+    assert order == ["runtime-env", "hover-state-compare", "capture-artifact-inventory"], output

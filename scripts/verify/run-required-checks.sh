@@ -540,6 +540,27 @@ except Exception:
           fi
         fi
       fi
+      # Modified by IMSsensory (fork): latka 70 - a declared input that is not
+      # on disk never certifies a row on the mtime path. The newest-mtime sweep
+      # only sees files that exist, so a deleted declared input left nothing
+      # newer than the artifact (es21: capture-artifact-inventory cached by
+      # mtime while latka 67's declared hover-fallback.json had been deleted).
+      # A non-glob declared input with no file (documented-optional globs
+      # excepted) forces a rerun; a helper failure is fail-closed the same way.
+      # The inputhash path needs no extra rule: the hash keys every present
+      # file by side/relpath, so a declared input deleted after the sidecar was
+      # seeded already changes the hash; an input absent at seed time and still
+      # absent is exactly the state the producer ran against. Forcing it there
+      # would re-dispatch every row with a speculative literal input (e.g.
+      # impl/index.html in a non-Vite impl) on every run, sidecar or not.
+      if [ "$stale_seen" = "0" ] && [ "$_cache_reason" = "mtime" ]; then
+        _latka70_missing=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" "$_RUN_REQUIRED_HELPERS" missing-declared-inputs "$IMPL_ROOT" "$REF_DIR" "$cid" 2>/dev/null) \
+          || _latka70_missing="declared inputs unverifiable"
+        if [ -n "$_latka70_missing" ]; then
+          echo "  ↻ $cid: declared input missing ($_latka70_missing) -> rerun"
+          stale_seen=1
+        fi
+      fi
       if [ "$stale_seen" = "1" ]; then
         STALE=$((STALE + 1))
         # Fall through to re-dispatch.
