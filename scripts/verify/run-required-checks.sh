@@ -211,7 +211,12 @@ RUNTIME_TEXT_PROVENANCE="$REF_DIR/runtime-text-sequence.provenance.json"
 
 # Portable file mtime (epoch seconds): BSD/macOS `stat -f %m`, GNU/Linux
 # `stat -c %Y`. Used by the B1 per-check staleness fallback + fresh-write seed.
-_mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+# fork patch 57 (IMSsensory): GNU form FIRST. On GNU coreutils `stat -f` is the
+# file-system query, so `stat -f %m <file>` prints a three-line block to stdout
+# and exits 1; the old order then appended the real value and produced a
+# multi-line "mtime" that broke the awk staleness test below into a FRESH verdict.
+# BSD `stat -c` fails with no stdout, so macOS still reaches `stat -f %m`.
+_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
 _RUN_REQUIRED_HELPERS="$REPO_ROOT/scripts/verify/run_required_helpers.py"
 _mtime_ns() { "$PYTHON_BIN" "$_RUN_REQUIRED_HELPERS" mtime-ns "$1"; }
 
@@ -477,7 +482,9 @@ except Exception:
           # sidecar is seeded ONLY after a real dispatch proves a fresh write.
           nin=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_inputs mtime "$IMPL_ROOT" "$REF_DIR" "$cid" 2>/dev/null || echo "UNREGISTERED")
           art_m=$(_mtime "$art")
-          if [[ "$nin" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+          # fork patch 57: compare only two numbers; anything else is not fresh
+          # migration evidence and the row is re-dispatched (fail-closed).
+          if [[ "$nin" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$art_m" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
             if awk "BEGIN{exit !($nin > $art_m + 1)}"; then
               stale_seen=1
             fi
