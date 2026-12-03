@@ -5610,3 +5610,70 @@ def test_latka64_capture_block_and_guard_share_one_window() -> None:
         '"$CAPTURE_RETRY_WINDOW_SECONDS" /dev/null', guard
     )
     assert '\n    capture_retry_window_seconds\n    python3 "$CAPTURE_RETRY_HELPER" \\\n' in script
+
+
+# Modified by IMSsensory (fork): latka 73 - Codex VA2 (the patch-64 grid windows
+# do not see a permutation INSIDE a window; sliding windows of about half a
+# window, stride one row, must clear the threshold too).
+
+
+def _latka73_tier(tmp_path: Path, ref: Any, impl: Any) -> dict[str, Any]:
+    result = _latka64_tier(tmp_path, ref, impl)
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    harness = tmp_path / "slides.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        + _latka64_bash_function(script, "target_mean_delta_window_min_ssim")
+        + 'target_mean_delta_window_min_ssim "$1"\n',
+        encoding="utf-8",
+    )
+    out = subprocess.run(
+        ["bash", str(harness), str(tmp_path / "target-mean-delta-windows" / "slides.tsv")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    count, slide_min = out.stdout.strip().split("\t")
+    result["slides"] = int(count)
+    result["slide_min"] = float(slide_min)
+    return result
+
+
+def _latka73_reverse_within_windows(frames: Any, windows: int) -> Any:
+    np = pytest.importorskip("numpy")
+    rows = len(frames)
+    bounds = [w * rows // windows for w in range(windows + 1)]
+    return np.concatenate([frames[bounds[w] : bounds[w + 1]][::-1] for w in range(windows)])
+
+
+def test_latka73_sliding_windows_pass_aligned_residue_hover(tmp_path: Path) -> None:
+    result = _latka73_tier(tmp_path, _latka64_hover(120, 72, 1), _latka64_hover(120, 72, 2))
+    # 4 grid windows of 30 rows; slides of (30 + 3) // 2 = 16 rows: 120 - 16 + 1.
+    assert result["windows"] == 4
+    assert result["slides"] == 105
+    assert result["slide_min"] >= 0.90
+
+
+def test_latka73_rejects_reversal_inside_each_window(tmp_path: Path) -> None:
+    ref = _latka64_hover(120, 72, 1)
+    impl = _latka64_hover(120, 72, 2)
+    aligned = _latka73_tier(tmp_path / "aligned", ref, impl)
+    within = _latka73_tier(tmp_path / "within", ref, _latka73_reverse_within_windows(impl, 4))
+    # The patch-64 grid windows cannot see it (the VA2 bypass) ...
+    assert within["full"] == aligned["full"] >= 0.90
+    assert within["window_min"] == aligned["window_min"] >= 0.90
+    # ... the sliding windows do.
+    assert within["slides"] >= 1
+    assert within["slide_min"] < 0.90 <= aligned["slide_min"]
+
+
+def test_latka73_pass_requires_every_slide_at_unchanged_threshold() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    window = script.index('-v ssim="$TARGET_MEAN_WINDOW_MIN_SSIM" -v threshold="$SSIM_THRESHOLD"')
+    count = script.index('[ "$TARGET_MEAN_SLIDES" -ge 1 ]', window)
+    slide = script.index(
+        '-v ssim="$TARGET_MEAN_SLIDE_MIN_SSIM" -v threshold="$SSIM_THRESHOLD"', count
+    )
+    assert slide < script.index('TARGET_RAW_FAIL="$PIXEL_FAIL"', slide)
+    assert '"$TARGET_MEAN_WINDOWS_DIR/slides.tsv"' in script

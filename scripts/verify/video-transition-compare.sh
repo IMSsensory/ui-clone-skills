@@ -4382,6 +4382,54 @@ for index, (ref_window, impl_window, count) in enumerate(windows, start=1):
         )
     )
 (windows_path / "windows.tsv").write_text("\n".join(window_lines) + "\n", encoding="utf-8")
+# Modified by IMSsensory (fork): latka 73 - sliding temporal windows (Codex VA2).
+# A grid window mean is blind to the order INSIDE that window: reversing every
+# window separately keeps every window sum (es20 `a`: 256 of 262 rows moved,
+# window min ssim 0.968787 unchanged, tier passed). Every contiguous run of
+# slide_length rows, stride one row, is averaged too. slide_length is about half
+# the shortest grid window and never equal to it: for a linear ramp a per-window
+# reversal keeps all sliding sums of the grid length as well.
+shortest = min(bounds[w + 1] - bounds[w] for w in range(window_count))
+slide_length = max(1, min(shortest, (shortest + 3) // 2))
+slide_lines = []
+ref_run = []
+impl_run = []
+ref_sum = None
+impl_sum = None
+for position, (ref_path, impl_path) in enumerate(pairs):
+    ref_frame = np.asarray(Image.open(ref_path).convert("L"), dtype=np.float64)
+    impl_frame = np.asarray(Image.open(impl_path).convert("L"), dtype=np.float64)
+    ref_run.append(ref_frame)
+    impl_run.append(impl_frame)
+    ref_sum = ref_frame.copy() if ref_sum is None else ref_sum + ref_frame
+    impl_sum = impl_frame.copy() if impl_sum is None else impl_sum + impl_frame
+    if len(ref_run) > slide_length:
+        ref_sum = ref_sum - ref_run.pop(0)
+        impl_sum = impl_sum - impl_run.pop(0)
+    if len(ref_run) < slide_length:
+        continue
+    index = len(slide_lines) + 1
+    ref_slide_out = windows_path / ("ref-s%04d.png" % index)
+    impl_slide_out = windows_path / ("impl-s%04d.png" % index)
+    for array, out_path in (
+        (ref_sum / slide_length, ref_slide_out),
+        (impl_sum / slide_length, impl_slide_out),
+    ):
+        carrier = np.clip(np.rint(array * 256.0), 0, 65535).astype(np.uint16)
+        Image.fromarray(carrier).save(out_path)
+    slide_lines.append(
+        "\t".join(
+            [
+                str(index),
+                str(position - slide_length + 2),
+                str(position + 1),
+                str(slide_length),
+                str(ref_slide_out),
+                str(impl_slide_out),
+            ]
+        )
+    )
+(windows_path / "slides.tsv").write_text("\n".join(slide_lines) + "\n", encoding="utf-8")
 print(
     "\t".join(
         [
@@ -4430,6 +4478,15 @@ PY
             TARGET_MEAN_WINDOW_MIN_SSIM="0"
             IFS=$'\t' read -r TARGET_MEAN_WINDOWS TARGET_MEAN_WINDOW_MIN_SSIM \
               <<< "$(target_mean_delta_window_min_ssim "$TARGET_MEAN_WINDOWS_DIR/windows.tsv")"
+            # Modified by IMSsensory (fork): latka 73 - order inside each window
+            # (Codex VA2). Every contiguous run of about half a window, stride one
+            # row, must clear the same unchanged $SSIM_THRESHOLD as well. Measured
+            # on es20 `a`: aligned min 0.961466 over 246 slides; impl reversed
+            # inside each grid window 0.831466 (the grid windows alone: 0.968787).
+            TARGET_MEAN_SLIDES="0"
+            TARGET_MEAN_SLIDE_MIN_SSIM="0"
+            IFS=$'\t' read -r TARGET_MEAN_SLIDES TARGET_MEAN_SLIDE_MIN_SSIM \
+              <<< "$(target_mean_delta_window_min_ssim "$TARGET_MEAN_WINDOWS_DIR/slides.tsv")"
             if [[ "$TARGET_MEAN_ROWS" =~ ^[0-9]+$ ]] \
                && [ "$TARGET_MEAN_ROWS" -eq "$TARGET_MATERIAL_ROWS" ] \
                && [ "$TARGET_MEAN_ROWS" -ge "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" ] \
@@ -4445,6 +4502,10 @@ PY
                && [[ "$TARGET_MEAN_WINDOWS" =~ ^[0-9]+$ ]] \
                && [ "$TARGET_MEAN_WINDOWS" -ge 2 ] \
                && awk -v ssim="$TARGET_MEAN_WINDOW_MIN_SSIM" -v threshold="$SSIM_THRESHOLD" \
+                      'BEGIN { exit !(ssim + 0 >= threshold + 0) }' \
+               && [[ "$TARGET_MEAN_SLIDES" =~ ^[0-9]+$ ]] \
+               && [ "$TARGET_MEAN_SLIDES" -ge 1 ] \
+               && awk -v ssim="$TARGET_MEAN_SLIDE_MIN_SSIM" -v threshold="$SSIM_THRESHOLD" \
                       'BEGIN { exit !(ssim + 0 >= threshold + 0) }'; then
               TARGET_RAW_FAIL="$PIXEL_FAIL"
               TARGET_RAW_MIN=$(awk 'NR == 1 || $1 + 0 < min { min = $1 } END { print min }' "$TARGET_RAW_SERIES")
@@ -4459,7 +4520,9 @@ PY
                 ARC_VERDICT_FAIL=0
                 echo "  ✓ noise-level arc timing (fork patch 58) confirmed by temporal-mean delta parity"
               fi
-              RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows) | ✅ |\n"
+              RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows; sliding min ssim ${TARGET_MEAN_SLIDE_MIN_SSIM} over ${TARGET_MEAN_SLIDES} slides) | ✅ |\n"
+              # Modified by IMSsensory (fork): latka 73 - the result line, the
+              # sidecar and the decline note carry the sliding count and min ssim.
               # Modified by IMSsensory (fork): latka 64 - the result line above and
               # the sidecar below carry the window count and the window min ssim.
               python3 -c '
@@ -4488,6 +4551,8 @@ import sys
     impl_arc,
     window_count,
     window_min_ssim,
+    slide_count,
+    slide_min_ssim,
 ) = sys.argv[1:]
 payload = {
     "schemaVersion": 1,
@@ -4516,6 +4581,8 @@ payload = {
     "temporalWindows": {
         "count": int(window_count),
         "minSsim": float(window_min_ssim),
+        "slidingCount": int(slide_count),
+        "slidingMinSsim": float(slide_min_ssim),
     },
     "dimensionsClose": True,
     "reason": (
@@ -4548,11 +4615,13 @@ with open(out, "w", encoding="utf-8") as handle:
                 "$((REF_LC - REF_FC))" \
                 "$((IMPL_LC - IMPL_FC))" \
                 "$TARGET_MEAN_WINDOWS" \
-                "$TARGET_MEAN_WINDOW_MIN_SSIM"
+                "$TARGET_MEAN_WINDOW_MIN_SSIM" \
+                "$TARGET_MEAN_SLIDES" \
+                "$TARGET_MEAN_SLIDE_MIN_SSIM"
               echo -e "${GREEN}  ✓ target temporal-mean delta parity: raw min ${TARGET_RAW_MIN}, material min ${TARGET_MATERIAL_MIN}, mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows (peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO}) — pass-by-target-mean-delta-parity${NC}"
             else
               # Modified by IMSsensory (fork): latka 64 - window min ssim in the note.
-              echo "  note: temporal-mean delta parity declined (mean-delta ssim ${TARGET_MEAN_SSIM}, peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO} over ${TARGET_MEAN_ROWS} averaged rows; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows) — raw delta verdict stands"
+              echo "  note: temporal-mean delta parity declined (mean-delta ssim ${TARGET_MEAN_SSIM}, peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO} over ${TARGET_MEAN_ROWS} averaged rows; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows; sliding min ssim ${TARGET_MEAN_SLIDE_MIN_SSIM} over ${TARGET_MEAN_SLIDES} slides) — raw delta verdict stands"
             fi
           fi
         fi
