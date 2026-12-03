@@ -149,6 +149,15 @@ VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"
 # residue level up to 0.09 of step above the settled median. 0.25 sits
 # between the two.
 VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD="0.25"
+# Modified by IMSsensory (fork): latka 81 - mid-ramp passage. Level 0.65 of
+# the hover step, swept -/+ 0.05, on the median-filtered progress smoothed by a
+# centered 7-row mean (one 10fps sample is 6 rows); the arc starts at the
+# interpolated passage through 0.25 of step. Measured on six recordings of one
+# unchanged pair: ref - impl within 3.2 frames at 0.60, 0.65 and 0.70.
+VIDEO_COMPARE_TARGET_NOISE_ARC_MID_LEVEL="0.65"
+VIDEO_COMPARE_TARGET_NOISE_ARC_MID_SPREAD="0.05"
+VIDEO_COMPARE_TARGET_NOISE_ARC_MID_BOX_ROWS="7"
+VIDEO_COMPARE_TARGET_NOISE_ARC_ONSET_LEVEL="0.25"
 # Independent 10fps WebM encodes can emit an isolated keyframe-residue change
 # long after a CSS hover arc has settled. Keep the first continuous action-era
 # cluster; a real long transition keeps producing adjacent 10fps source
@@ -3052,6 +3061,37 @@ PY
 # and declines when moved one 10fps sample later. A continuous overhang
 # penalty would also pass the 40% repaint at f-080..091 (same peak and
 # duration), so the cliff is kept; the decline is fail-closed.
+# Modified by IMSsensory (fork): latka 79 - the es22 +6 decline is a cost
+# accepted, not a requirement. Two rules that read it provisional were
+# measured and rejected: window at passage + 24 (constant tuned toward one
+# recording) and a pre-window excursion counted only with >= 6 rows inside
+# the window. The latter passes a 40% es18 impl repaint f-070..081
+# (deltas 4/2/10) that this rule declines (19/21/21), and it only moves the
+# cliff by 5 rows. Measured cliff here: es22 ref held at its dip level to
+# f-076 is provisional, to f-077 declined.
+# Modified by IMSsensory (fork): latka 81 - the verdict rests on the
+# MID-RAMP PASSAGE instead of the first passage through 0.80. Measured on six
+# recordings of the same `.utility a` pair with an unchanged impl (es17, es18,
+# es22, es23, es26, es27; es23 ref = es18 ref and es26 impl = es18 impl bit for
+# bit, so 5 independent ref and 5 impl series): the 0.80 passage sits on the
+# 10fps plateau edge of the settling tail. Latka 71 read es27 declined (finish
+# deltas 26/14/14): es27 ref plateaus at 0.74 of step f-051..060, dips to 0.65
+# f-061..068, reaches 0.82 only at f-075 and 0.92 at f-087, while its ramp
+# matched impl (ref - impl +1.3 frames at 0.65). Per side: the 5-row median
+# progress is smoothed by a centered MID_BOX_ROWS mean (the staircase becomes a
+# ramp), the arc starts at the interpolated passage through ONSET_LEVEL,
+# capped at the strict first change (es23 impl: first change f-047, amplitude
+# rose at f-039), and ends at the interpolated passage through MID_LEVEL -/+
+# MID_SPREAD (0.60/0.65/0.70) or at the late-change end. Mid tolerance is
+# floor(max_delta / 2) = 9 frames: real deltas measured within 3.2 frames at
+# every level, a doubled 18-frame ramp reads 11.2..12.8, es18 impl at half
+# tempo 11.3..11.8; a doubled 12-frame ramp (8.0) stays provisional as in
+# latka 76. The latka 71 finish (first passage 0.83/0.80/0.77 plus the late
+# guard, unchanged) stays as a settle cap with tolerance 2 * max_delta = 36:
+# it alone declines a ref held 0.19 of step below its settled level for 40
+# rows (42 frames at 0.83), which the mid passage does not see; es27 reads 26
+# there. The late window, its 0.80 anchor and its phase cliff are unchanged,
+# so the es22 +6 decline (latka 79 pinned cost) stays.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"
@@ -3069,7 +3109,11 @@ target_noise_arc_verdict() {
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_BAND_SPREAD" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND" \
-    "$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" <<'PY'
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_MID_LEVEL" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_MID_SPREAD" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_MID_BOX_ROWS" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_ONSET_LEVEL" <<'PY'
 import json
 import math
 import sys
@@ -3096,6 +3140,10 @@ from PIL import Image
     filter_rows_text,
     raw_band_text,
     late_guard_text,
+    mid_level_text,
+    mid_spread_text,
+    mid_box_rows_text,
+    onset_level_text,
 ) = sys.argv[1:]
 
 
@@ -3117,6 +3165,11 @@ try:
     raw_band = float(raw_band_text)
     # Modified by IMSsensory (fork): latka 71 - late-change guard, of step.
     late_guard = float(late_guard_text)
+    # Modified by IMSsensory (fork): latka 81 - mid-ramp passage constants.
+    mid_level = float(mid_level_text)
+    mid_spread = float(mid_spread_text)
+    mid_box_rows = int(mid_box_rows_text)
+    onset_level = float(onset_level_text)
     sides = (
         ("ref", Path(ref_dir), int(ref_first), int(ref_last)),
         ("impl", Path(impl_dir), int(impl_first), int(impl_last)),
@@ -3140,6 +3193,18 @@ if (
 if not (band_fraction + band_spread < late_guard < 1.0):
     decline("invalid constants")
 bands = (band_fraction - band_spread, band_fraction, band_fraction + band_spread)
+# Modified by IMSsensory (fork): latka 81 - the mid band sits above the onset
+# level and below the lowest settle-cap passage level; the box is odd so it
+# stays centered.
+if (
+    mid_spread < 0.0
+    or not (0.0 < onset_level < mid_level - mid_spread)
+    or not (mid_level + mid_spread < 1.0 - band_fraction - band_spread)
+    or mid_box_rows < 1
+    or mid_box_rows % 2 == 0
+):
+    decline("invalid constants")
+mid_levels = (mid_level - mid_spread, mid_level, mid_level + mid_spread)
 
 
 def amplitude_series(directory):
@@ -3187,6 +3252,30 @@ def passage_frame(progress, first, last, level):
         if progress[frame - 1] >= level:
             return frame
     return last
+
+
+# Modified by IMSsensory (fork): latka 81 - centered running mean (edges
+# truncated) and an interpolated forward passage. The amplitude is a 10fps
+# staircase expanded to 60fps rows; the mean over one sample turns each step
+# into a short ramp, so the passage moves with the level instead of jumping a
+# whole sample at a plateau edge.
+def box_mean(series, rows):
+    half = rows // 2
+    return np.asarray(
+        [float(np.mean(series[max(0, i - half) : i + half + 1])) for i in range(len(series))],
+        dtype=np.float64,
+    )
+
+
+def interpolated_passage(progress, first, last, level):
+    for frame in range(first, last + 1):
+        value = progress[frame - 1]
+        if value >= level:
+            if frame == first:
+                return float(frame)
+            previous = progress[frame - 2]
+            return frame - 1 + (level - previous) / (value - previous)
+    return float(last)
 
 
 measured = []
@@ -3239,6 +3328,18 @@ for name, directory, first, last in sides:
     finish_low, finish, finish_high = (
         max(frame, late_end) for frame in (passage_low, passage, passage_high)
     )
+    # Modified by IMSsensory (fork): latka 81 - mid-ramp passage. The arc starts
+    # at the interpolated onset (never after the strict first change) and ends
+    # at the mid-band passage, or at the late-change end when the guard fired.
+    smooth = box_mean(progress, mid_box_rows)
+    onset = min(float(first), interpolated_passage(smooth, 2, last, onset_level))
+    mid_start = max(2, int(math.floor(onset)))
+    mid_low, mid_nominal, mid_high = (
+        interpolated_passage(smooth, mid_start, last, level) for level in mid_levels
+    )
+    mid_finish_low, mid_finish, mid_finish_high = (
+        max(frame, float(late_end)) for frame in (mid_low, mid_nominal, mid_high)
+    )
     measured.append(
         {
             "side": name,
@@ -3270,6 +3371,14 @@ for name, directory, first, last in sides:
             "finishArc": finish - first,
             "finishArcBandLow": finish_low - first,
             "finishArcBandHigh": finish_high - first,
+            # Modified by IMSsensory (fork): latka 81 - mid-ramp passage (decides).
+            "onsetFrame": round(onset, 2),
+            "midPassageFrame": round(mid_nominal, 2),
+            "midPassageFrameLevelLow": round(mid_low, 2),
+            "midPassageFrameLevelHigh": round(mid_high, 2),
+            "midArc": round(mid_finish - onset, 2),
+            "midArcLevelLow": round(mid_finish_low - onset, 2),
+            "midArcLevelHigh": round(mid_finish_high - onset, 2),
         }
     )
 
@@ -3296,6 +3405,19 @@ finish_deltas = [
 finish_delta = finish_deltas[1]
 finish_worst_margin = min(limit - value for limit, value in zip(tolerances, finish_deltas))
 accepted = ratio >= ratio_floor and finish_worst_margin >= 0
+# Modified by IMSsensory (fork): latka 81 - the mid-ramp passage decides; the
+# latka 71 finish stays as a settle cap at 2 * max_delta, and what latka 71
+# alone would decide is written as latka71Status.
+latka71_accepted = accepted
+mid_tolerance = max_delta // 2
+settle_tolerance = 2 * max_delta
+mid_deltas = [
+    round(abs(ref[key] - impl[key]), 2) for key in ("midArcLevelLow", "midArc", "midArcLevelHigh")
+]
+mid_delta = mid_deltas[1]
+mid_worst_margin = round(min(mid_tolerance - value for value in mid_deltas), 2)
+settle_worst_margin = min(settle_tolerance - value for value in finish_deltas)
+accepted = ratio >= ratio_floor and mid_worst_margin >= 0 and settle_worst_margin >= 0
 print(
     "  noise-level arc: ref %d frames (strict %d), impl %d frames (strict %d), "
     "delta %d (max %d); hover step ref %.2f / impl %.2f of 255, ratio %.3f; "
@@ -3340,7 +3462,7 @@ print(
 # Modified by IMSsensory (fork): latka 71 - the two lines above keep the
 # latka 60 readout; this one carries the measurement that decides.
 print(
-    "  noise-level arc first passage %.2f/%.2f/%.2f of step (latka 71, decides): "
+    "  noise-level arc first passage %.2f/%.2f/%.2f of step (latka 71, settle cap): "
     "ref %d/%d/%d, impl %d/%d/%d frames, delta %d/%d/%d (max %d/%d/%d), worst margin %d; "
     "late guard %.2f from passage + %d: peak ref %.3f / impl %.3f"
     % (
@@ -3366,6 +3488,35 @@ print(
         impl["lateWindowPeakOfStep"],
     )
 )
+# Modified by IMSsensory (fork): latka 81 - the measurement that decides.
+print(
+    "  noise-level arc mid-ramp passage %.2f/%.2f/%.2f of step (latka 81, decides): "
+    "ref %.1f/%.1f/%.1f, impl %.1f/%.1f/%.1f frames from onset, delta %.1f/%.1f/%.1f "
+    "(max %d), worst margin %.1f; settle cap delta %d/%d/%d (max %d), worst margin %d; "
+    "latka 71 alone: %s"
+    % (
+        mid_levels[0],
+        mid_levels[1],
+        mid_levels[2],
+        ref["midArcLevelLow"],
+        ref["midArc"],
+        ref["midArcLevelHigh"],
+        impl["midArcLevelLow"],
+        impl["midArc"],
+        impl["midArcLevelHigh"],
+        mid_deltas[0],
+        mid_deltas[1],
+        mid_deltas[2],
+        mid_tolerance,
+        mid_worst_margin,
+        finish_deltas[0],
+        finish_deltas[1],
+        finish_deltas[2],
+        settle_tolerance,
+        settle_worst_margin,
+        "provisional" if latka71_accepted else "declined",
+    )
+)
 if out_json:
     # Modified by IMSsensory (fork): latka 60 - schemaVersion 2 keeps every
     # version 1 key; band/tolerance/delta/settleFrame/noiseArc now describe the
@@ -3375,7 +3526,7 @@ if out_json:
     # latka 60 settling sweep); status is the latka 71 verdict and the new keys
     # carry the first passage, the late guard and the finish deltas.
     payload = {
-        "schemaVersion": 3,
+        "schemaVersion": 4,
         "status": "provisional" if accepted else "declined",
         "band": band_fraction,
         "tolerance": tolerance,
@@ -3394,7 +3545,9 @@ if out_json:
         "rawBand": raw_band,
         "rawTolerance": raw_tolerance,
         "rawDelta": raw_delta,
-        "decidingMethod": "first-passage-late-guard",
+        # Modified by IMSsensory (fork): latka 81 - schemaVersion 4 keeps every
+        # version 3 key with its meaning; the new keys below decide.
+        "decidingMethod": "mid-ramp-passage-settle-cap",
         "bandSweepStatus": "provisional" if band_sweep_accepted else "declined",
         "passageLevels": [round(1.0 - band, 4) for band in bands],
         "lateGuard": late_guard,
@@ -3403,6 +3556,17 @@ if out_json:
         "finishDeltas": finish_deltas,
         "finishDelta": finish_delta,
         "finishWorstMargin": finish_worst_margin,
+        "midLevels": [round(level, 4) for level in mid_levels],
+        "midBoxRows": mid_box_rows,
+        "onsetLevel": onset_level,
+        "midTolerance": mid_tolerance,
+        "midDeltas": mid_deltas,
+        "midDelta": mid_delta,
+        "midWorstMargin": mid_worst_margin,
+        "settleTolerance": settle_tolerance,
+        "settleWorstMargin": settle_worst_margin,
+        "latka71Status": "provisional" if latka71_accepted else "declined",
+        "verdictWorstMargin": min(mid_worst_margin, settle_worst_margin),
     }
     with open(out_json, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
@@ -3416,24 +3580,43 @@ late_note = "".join(
     for side in measured
     if side["lateChangeEnd"] is not None
 )
-if finish_delta > tolerance:
+# Modified by IMSsensory (fork): latka 81 - the mid-ramp passage first, then
+# the settle cap (latka 71 finish at 2 * max_delta), each at the nominal level
+# and then across its sweep.
+if mid_delta > mid_tolerance:
     decline(
-        "settling arcs differ by %d frames (>%d) at first passage %.2f of step%s"
-        % (finish_delta, tolerance, 1.0 - bands[1], late_note)
+        "settling arcs differ by %.1f frames (>%d) at mid-ramp passage %.2f of step%s"
+        % (mid_delta, mid_tolerance, mid_levels[1], late_note)
     )
-# Modified by IMSsensory (fork): latka 60 - a pass at the nominal band that a
-# neighbouring band overturns sits on the band edge and is declined.
-if finish_worst_margin < 0:
+if finish_delta > settle_tolerance:
     decline(
-        "settling arcs differ by %d/%d/%d frames (>%d/%d/%d) across first passage "
+        "settling arcs differ by %d frames (>%d) at first passage %.2f of step (settle cap)%s"
+        % (finish_delta, settle_tolerance, 1.0 - bands[1], late_note)
+    )
+if mid_worst_margin < 0:
+    decline(
+        "settling arcs differ by %.1f/%.1f/%.1f frames (>%d) across mid-ramp passage "
         "%.2f/%.2f/%.2f: verdict hinges on the band edge%s"
+        % (
+            mid_deltas[0],
+            mid_deltas[1],
+            mid_deltas[2],
+            mid_tolerance,
+            mid_levels[0],
+            mid_levels[1],
+            mid_levels[2],
+            late_note,
+        )
+    )
+if settle_worst_margin < 0:
+    decline(
+        "settling arcs differ by %d/%d/%d frames (>%d) across first passage "
+        "%.2f/%.2f/%.2f (settle cap): verdict hinges on the band edge%s"
         % (
             finish_deltas[0],
             finish_deltas[1],
             finish_deltas[2],
-            tolerances[0],
-            tolerances[1],
-            tolerances[2],
+            settle_tolerance,
             1.0 - bands[0],
             1.0 - bands[1],
             1.0 - bands[2],

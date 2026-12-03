@@ -34,7 +34,9 @@
 #        rests (carousel rotation replacing its nodes on a timer) is
 #        time-driven churn, reported under temporalMotion as confirmed
 #        time-only; a removal right after a scroll step with no timer
-#        churn evidence stays unmeasurable (fork patch 72).
+#        churn evidence stays unmeasurable (fork patch 72). Only the
+#        candidate's OWN removal at rest counts: later same-selector
+#        churn never reclassifies a scroll-caused removal (fork patch 78).
 #     6. Recheck actual end position and document height after sampling;
 #        a stale endpoint cannot PASS. Unsettled candidates → FAIL.
 #
@@ -399,13 +401,15 @@ for VP in "${VPS[@]}"; do
       const cbFull = controlAtMaxFull[c.idx];
       if (!a || !b || !ca || !cb || !cbFull) {
         // fork patch 72: a node replaced by a timer at a resting scroll
-        // position is churn, not an interrupted probe. Evidence is the
-        // candidate's own removal receipt past the grace, or same-selector
-        // removals at a resting position (the carousel keeps rotating while
-        // the probe waits). No such evidence keeps the fail-closed verdict.
+        // position is churn, not an interrupted probe.
+        // Modified by IMSsensory (fork) - fork patch 78 (Codex SE2): the
+        // evidence is the candidate's OWN removal receipt, at rest and past
+        // the grace. A receipt with timed=false is a scroll-caused removal;
+        // same-selector churn of OTHER nodes later at rest is reported but
+        // never reclassifies it. No receipt keeps the fail-closed verdict.
         const removal = removals.get(String(c.idx)) || null;
         const churn = churnBySelector.get(c.selector) || { timed: 0, withinGrace: 0 };
-        const timeDriven = !!removal && (removal.timed || churn.timed > 0);
+        const timeDriven = !!removal && removal.timed === true;
         if (timeDriven) {
           temporalMotion.push({
             selector: c.selector,
@@ -421,9 +425,10 @@ for VP in "${VPS[@]}"; do
           selector: c.selector,
           reason: removal
             ? 'target removed ' + removal.sinceScrollMs + ' ms after a scroll step (grace ' + REMOVAL_GRACE_MS
-              + ' ms) with no same-selector churn at a resting scroll position'
+              + ' ms' + (removal.resting ? '' : ', scroll position moved') + '); own removal not at rest, '
+              + churn.timed + ' same-selector removal(s) at rest do not reclassify it'
             : 'target missing during end-position probe',
-          ...(removal ? { removal } : {}),
+          ...(removal ? { removal: { ...removal, sameSelectorTimedRemovals: churn.timed, sameSelectorRemovalsWithinGrace: churn.withinGrace } } : {}),
         });
         continue;
       }

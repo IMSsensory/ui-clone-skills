@@ -23,6 +23,18 @@ Modified by IMSsensory (fork): latka 76 (IMSsensory). Pins the measured limits:
 a doubled short hover (12 -> 24 frames) is inside the absolute 14-frame
 tolerance and stays provisional, 18 -> 36 declines; the es22 ref regression
 moved one 10fps sample into the late window declines (phase cliff, kept).
+
+Modified by IMSsensory (fork): latka 79 (IMSsensory). That decline is pinned
+as a cost accepted, not as a requirement. Pinned too: a 40% repaint that
+starts before the window and ends inside it declines (the rejected
+6-row-overlap rule passed it), and the cliff sits between f-076 and f-077.
+
+Modified by IMSsensory (fork): latka 81 (IMSsensory). The mid-ramp passage
+(0.60/0.65/0.70 of step, 7-row mean on the median, arc from the interpolated
+0.25 onset) decides with tolerance floor(18 / 2) = 9; the latka 71 finish
+stays as a settle cap at 36, written as schemaVersion 4. All six real
+recordings (es26, es27 added) are provisional with margin >= 4; every negative
+still declines; the latka 79 pins (es22 +6 cost, phase cliff) are unchanged.
 """
 
 from __future__ import annotations
@@ -359,7 +371,8 @@ def test_latka60_es18_recording_settles_equally_and_is_provisional(tmp_path: Pat
     assert proc.returncode == 0, proc.stdout + proc.stderr
     # Modified by IMSsensory (fork): latka 71 - schemaVersion 3 keeps every
     # version 2 key; the values below are the latka 60 settling readout.
-    assert payload["schemaVersion"] == 3
+    # Modified by IMSsensory (fork): latka 81 - schemaVersion 4 keeps them too.
+    assert payload["schemaVersion"] == 4
     assert payload["status"] == "provisional"
     assert ES18_SCHEMA_V1_KEYS <= set(payload)
     sides = _sides(payload)
@@ -542,6 +555,9 @@ LATKA71_EXPECTED_FINISH_DELTAS = {
     "es18": [4, 2, 10],
     "es22": [4, 0, 0],
     "es23": [10, 8, 8],
+    # Modified by IMSsensory (fork): latka 81 - es26, es27 (latka 71 finish).
+    "es26": [2, 2, 10],
+    "es27": [26, 14, 14],
 }
 SCHEMA_V2_KEYS = ES18_SCHEMA_V1_KEYS | {
     "method", "filterRows", "bandSpread", "bands", "tolerances", "deltas",
@@ -608,9 +624,10 @@ def test_latka71_real_recording_is_provisional(tmp_path: Path, recording: str) -
     proc, payload = _run_fixture(tmp_path, recording)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert payload["schemaVersion"] == 3
+    # Modified by IMSsensory (fork): latka 81 - the mid-ramp passage decides.
+    assert payload["schemaVersion"] == 4
     assert payload["status"] == "provisional"
-    assert payload["decidingMethod"] == "first-passage-late-guard"
+    assert payload["decidingMethod"] == "mid-ramp-passage-settle-cap"
     assert SCHEMA_V2_KEYS | SCHEMA_V3_NEW_KEYS <= set(payload)
     for side in _sides(payload).values():
         assert SIDE_V2_KEYS | SIDE_V3_NEW_KEYS <= set(side)
@@ -618,10 +635,12 @@ def test_latka71_real_recording_is_provisional(tmp_path: Path, recording: str) -
         assert side["lateWindowPeakOfStep"] < payload["lateGuard"]
     assert payload["passageLevels"] == [0.83, 0.8, 0.77]
     assert payload["finishTolerances"] == payload["tolerances"] == [14, 14, 13]
-    assert payload["finishWorstMargin"] >= 3
+    # Modified by IMSsensory (fork): latka 81 - the latka 71 finish margin is
+    # informational (es27 reads -12); the deciding margins are pinned below.
+    assert payload["verdictWorstMargin"] >= 4
     if recording in LATKA71_EXPECTED_FINISH_DELTAS:
         assert payload["finishDeltas"] == LATKA71_EXPECTED_FINISH_DELTAS[recording]
-    assert "first passage 0.83/0.80/0.77 of step (latka 71, decides)" in proc.stdout
+    assert "first passage 0.83/0.80/0.77 of step (latka 71, settle cap)" in proc.stdout
 
 
 @needs_python_imaging
@@ -714,7 +733,10 @@ def test_latka71_constants() -> None:
     script = VIDEO_COMPARE.read_text(encoding="utf-8")
     assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD="0.25"\n' in script
     # The guard must sit above the widest swept band (0.20 + 0.03).
-    assert script.count('"$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" <<\'PY\'') == 1
+    # Modified by IMSsensory (fork): latka 81 - the guard is no longer the last
+    # argument of the heredoc; it is still passed exactly once.
+    assert script.count('"$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" \\\n') == 1
+    assert script.count('"$VIDEO_COMPARE_TARGET_NOISE_ARC_ONSET_LEVEL" <<\'PY\'') == 1
 
 
 
@@ -738,10 +760,18 @@ def test_latka76_doubled_ramp_declines_only_past_the_absolute_tolerance(
 
 
 @needs_python_imaging
-def test_latka76_es22_ref_regression_one_sample_later_is_declined(tmp_path: Path) -> None:
-    # The phase cliff of the late window, kept on purpose: the real es22 ref
-    # regression (f-063..074, 0.35 of step) moved by one 10fps sample ends at
-    # f-080, inside the window opened at f-077, and the pair declines.
+def test_latka79_pinned_cost_es22_ref_regression_one_sample_later_declines(
+    tmp_path: Path,
+) -> None:
+    """Modified by IMSsensory (fork): latka 79 - PINNED COST, not a necessity.
+
+    The real es22 ref regression (f-063..074, 0.35 of step) moved by one 10fps
+    sample ends at f-080, inside the window opened at f-077, and the pair
+    declines. A rule could read it provisional (measured: window at passage +
+    24, or 6-row overlap for pre-window excursions); both were rejected, so
+    this decline is the accepted price of a fail-closed late guard. Change this
+    pin only together with a rule that still declines every negative below.
+    """
     ref, _ = _fixture("es22", "ref")
     shifted = ref.copy()
     shifted[63:69] = ref[75:81]
@@ -763,3 +793,239 @@ def test_latka76_limits_are_documented_in_the_verdict_comment() -> None:
     comment = script[start : script.index("target_noise_arc_verdict() {", start)]
     assert "12 -> 24 stay provisional" in comment
     assert "Phase cliff" in comment
+    # Modified by IMSsensory (fork): latka 79 - the cost and the rejected rules.
+    assert "latka 79" in comment
+    assert "cost\n# accepted, not a requirement" in comment
+
+
+# Modified by IMSsensory (fork): latka 79 - pins against the rejected
+# 6-row-overlap rule and the measured position of the phase cliff.
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("start", "end", "deltas"),
+    [(70, 77, [15, 17, 17]), (66, 81, [19, 21, 21]), (70, 81, [19, 21, 21])],
+)
+def test_latka79_es18_repaint_starting_before_the_window_and_ending_in_it_is_declined(
+    tmp_path: Path, start: int, end: int, deltas: list[int]
+) -> None:
+    # impl's late window opens at f-077. A 40% repaint that starts before it
+    # and ends 1..5 rows inside it is a real late change: declined. The
+    # rejected 6-row-overlap rule read f-070..081 provisional (4/2/10).
+    impl, _ = _fixture("es18", "impl")
+    impl[start : end + 1] -= 0.4 * 9.01
+
+    proc, payload = _run_fixture(tmp_path, "es18", impl=impl)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    impl_side = _sides(payload)["impl"]
+    assert impl_side["lateWindowStart"] == 77
+    assert impl_side["lateChangeEnd"] == end + 1
+    assert payload["finishDeltas"] == deltas
+
+
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("held_to", "status", "deltas"),
+    [
+        (76, "provisional", [4, 0, 0]),
+        (77, "declined", [15, 19, 19]),
+        (81, "declined", [19, 23, 23]),
+        (82, "declined", [20, 24, 24]),
+    ],
+)
+def test_latka79_es22_phase_cliff_sits_at_the_window_start(
+    tmp_path: Path, held_to: int, status: str, deltas: list[int]
+) -> None:
+    # Documentation of the cliff (cost accepted): es22 ref held at its 0.35 dip
+    # level from f-063 stays provisional while it ends before the window
+    # (f-077) and declines from the first row inside it.
+    ref, _ = _fixture("es22", "ref")
+    ref[63 : held_to + 1] = ref[70]
+
+    proc, payload = _run_fixture(tmp_path, "es22", ref=ref)
+
+    assert payload["status"] == status, proc.stdout + proc.stderr
+    assert payload["finishDeltas"] == deltas
+    expected_end = None if status == "provisional" else held_to + 1
+    assert _sides(payload)["ref"]["lateChangeEnd"] == expected_end
+
+
+# Modified by IMSsensory (fork): latka 81 - the mid-ramp passage decides; the
+# latka 71 finish is a settle cap at 2 * max_delta. es26 and es27 fixtures
+# added (es27 is the live false decline of latka 71: 26/14/14).
+LATKA81_SCHEMA_V4_NEW_KEYS = {
+    "midLevels", "midBoxRows", "onsetLevel", "midTolerance", "midDeltas",
+    "midDelta", "midWorstMargin", "settleTolerance", "settleWorstMargin",
+    "latka71Status", "verdictWorstMargin",
+}
+LATKA81_SIDE_V4_NEW_KEYS = {
+    "onsetFrame", "midPassageFrame", "midPassageFrameLevelLow",
+    "midPassageFrameLevelHigh", "midArc", "midArcLevelLow", "midArcLevelHigh",
+}
+LATKA81_REAL_RECORDINGS = ("es17", "es18", "es22", "es23", "es26", "es27")
+
+
+def test_latka81_fixtures_include_es26_and_es27() -> None:
+    assert set(LATKA81_REAL_RECORDINGS) <= set(_recordings())
+    # es26 change points were not kept by the run: impl takes es18's (same
+    # series bit for bit), ref first change = amplitude onset, ref last change
+    # = 299 (widest late window). Recorded in the fixture itself.
+    for side in ("ref", "impl"):
+        data = json.loads((FIXTURES / f"es26_a_{side}.json").read_text(encoding="utf-8"))
+        assert "reconstructed" in data["marksSource"]
+    for side, marks in (("ref", (39, 135)), ("impl", (39, 297))):
+        assert _fixture("es27", side)[1] == marks
+
+
+@needs_python_imaging
+@pytest.mark.parametrize("recording", LATKA81_REAL_RECORDINGS)
+def test_latka81_every_real_recording_is_provisional_with_margin(
+    tmp_path: Path, recording: str
+) -> None:
+    proc, payload = _run_fixture(tmp_path, recording)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["schemaVersion"] == 4
+    assert payload["status"] == "provisional"
+    assert payload["decidingMethod"] == "mid-ramp-passage-settle-cap"
+    assert SCHEMA_V2_KEYS | SCHEMA_V3_NEW_KEYS | LATKA81_SCHEMA_V4_NEW_KEYS <= set(payload)
+    for side in _sides(payload).values():
+        assert SIDE_V2_KEYS | SIDE_V3_NEW_KEYS | LATKA81_SIDE_V4_NEW_KEYS <= set(side)
+        assert side["onsetFrame"] <= side["firstChange"]
+    assert payload["midLevels"] == [0.6, 0.65, 0.7]
+    assert payload["midTolerance"] == 9
+    assert payload["settleTolerance"] == 36
+    assert payload["midWorstMargin"] >= 4
+    assert payload["settleWorstMargin"] >= 4
+    assert payload["verdictWorstMargin"] >= 4
+    assert "mid-ramp passage 0.60/0.65/0.70 of step (latka 81, decides)" in proc.stdout
+
+
+@needs_python_imaging
+def test_latka81_es27_false_decline_of_latka71_is_provisional(tmp_path: Path) -> None:
+    # es27 ref plateaus at 0.74 of step, dips to 0.65 and reaches 0.82 only at
+    # f-075: the 0.80 passage lags impl by 14 frames, 0.83 by 26. Its ramp
+    # matches impl within 3 frames at every mid level. impl's strict last
+    # change f-297 is residue: the late window peak stays near 0.1 of step.
+    proc, payload = _run_fixture(tmp_path, "es27")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["latka71Status"] == "declined"
+    assert payload["finishDeltas"] == [26, 14, 14]
+    assert payload["finishWorstMargin"] == -12
+    assert payload["status"] == "provisional"
+    assert max(payload["midDeltas"]) <= 3
+    sides = _sides(payload)
+    assert sides["ref"]["passageFrame"] == 75
+    assert sides["impl"]["passageFrame"] == 61
+    assert sides["impl"]["strictLastChange"] == 297
+    assert sides["impl"]["lateChangeEnd"] is None
+    assert sides["impl"]["lateWindowPeakOfStep"] < 0.11
+
+
+@needs_python_imaging
+@pytest.mark.parametrize("ramp", [18, 24, 30])
+def test_latka81_doubled_ramp_from_18_frames_is_declined(tmp_path: Path, ramp: int) -> None:
+    ref = _amplitude_curve(first=39, ramp_frames=ramp, step=9.2, residue=0.07, seed=100)
+    impl = _amplitude_curve(first=39, ramp_frames=2 * ramp, step=9.2, residue=0.07, seed=200)
+
+    proc, payload = _run(tmp_path, ref, impl, (39, 151), (39, 221))
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert max(payload["midDeltas"]) > payload["midTolerance"] == 9
+    assert "settling arcs differ" in proc.stdout
+
+
+@needs_python_imaging
+@pytest.mark.parametrize("recording", ["es17", "es18", "es22"])
+def test_latka81_impl_at_half_tempo_is_declined_on_the_mid_passage(
+    tmp_path: Path, recording: str
+) -> None:
+    impl, marks = _fixture(recording, "impl")
+
+    proc, payload = _run_fixture(tmp_path, recording, impl=_half_tempo(impl, marks[0]))
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert max(payload["midDeltas"]) > payload["midTolerance"]
+
+
+@needs_python_imaging
+def test_latka81_ref_held_below_settled_is_declined_by_the_settle_cap(tmp_path: Path) -> None:
+    # The mid passage does not see a slow settle above 0.70 of step; the
+    # settle cap (0.83 passage, 42 frames > 36) does.
+    ref, _ = _fixture("es18", "ref")
+    ref[61:101] = 9.603 - 0.19 * 9.308
+
+    proc, payload = _run_fixture(tmp_path, "es18", ref=ref)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert payload["midWorstMargin"] >= 0
+    assert payload["settleWorstMargin"] < 0
+    assert "(settle cap): verdict hinges on the band edge" in proc.stdout
+
+
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("start", "end"), [(150, 161), (150, 153), (80, 91), (70, 77), (66, 81), (70, 81)]
+)
+def test_latka81_es18_impl_repaints_are_declined(tmp_path: Path, start: int, end: int) -> None:
+    impl, _ = _fixture("es18", "impl")
+    impl[start : end + 1] -= 0.4 * 9.01
+
+    proc, payload = _run_fixture(tmp_path, "es18", impl=impl)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert _sides(payload)["impl"]["lateChangeEnd"] == end + 1
+    assert max(payload["midDeltas"]) > payload["midTolerance"]
+
+
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("held_to", "status"),
+    [(76, "provisional"), (77, "declined"), (81, "declined"), (82, "declined"), (86, "declined")],
+)
+def test_latka81_es22_ref_dip_keeps_the_latka79_cliff(
+    tmp_path: Path, held_to: int, status: str
+) -> None:
+    # The late window (0.80 passage f-059 + 18) is unchanged, so the cliff
+    # between f-076 and f-077 is too.
+    ref, _ = _fixture("es22", "ref")
+    ref[63 : held_to + 1] = ref[70]
+
+    proc, payload = _run_fixture(tmp_path, "es22", ref=ref)
+
+    assert payload["status"] == status, proc.stdout + proc.stderr
+    expected_end = None if status == "provisional" else held_to + 1
+    assert _sides(payload)["ref"]["lateChangeEnd"] == expected_end
+
+
+@needs_python_imaging
+def test_latka81_es22_ref_dip_one_sample_later_still_declines(tmp_path: Path) -> None:
+    # latka 79 pinned cost, unchanged by latka 81.
+    ref, _ = _fixture("es22", "ref")
+    shifted = ref.copy()
+    shifted[63:69] = ref[75:81]
+    shifted[69:81] = ref[63:75]
+
+    proc, payload = _run_fixture(tmp_path, "es22", ref=shifted)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert _sides(payload)["ref"]["lateChangeEnd"] == 81
+
+
+def test_latka81_constants() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_MID_LEVEL="0.65"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_MID_SPREAD="0.05"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_MID_BOX_ROWS="7"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_ONSET_LEVEL="0.25"\n' in script
+    start = script.index("# Modified by IMSsensory (fork): latka 81 - the verdict rests")
+    comment = script[start : script.index("target_noise_arc_verdict() {", start)]
+    assert "26/14/14" in comment
+    assert "2 * max_delta = 36" in comment

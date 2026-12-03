@@ -194,8 +194,12 @@ const landmark = {
  tagName:'MAIN',id:'page',className:'',parentElement:body,
  matches:()=>false,getBoundingClientRect:()=>({width:1000,height:2000,bottom:2000})
 };
+// fork patch 78: another node with the candidate's selector, no probe pin.
+const sibling = {nodeType:1,isConnected:false,tagName:'DIV',id:'card',className:'',
+ getAttribute:()=>null, querySelectorAll:()=>[]};
+let churned=0;
 global.window={innerHeight:800,scrollY:0,scrollTo({top}){this.scrollY=top;
- if (MODE==='scroll-removal' && top===5000 && !removed && global.__removalCb) fireRemoval();}};
+ if ((MODE==='scroll-removal' || MODE==='scroll-removal-churn') && top===5000 && !removed && global.__removalCb) fireRemoval();}};
 global.document={documentElement:html,body,scrollingElement:html,
  querySelectorAll:s=>s.startsWith('main,') && (MODE==='root-overflow' || MODE==='fixed-landmark') ? [landmark]
    : s.includes('footer') ? [] : [el],
@@ -214,6 +218,7 @@ global.setTimeout=f=>{
  ticks++;
  if (MODE==='late-growth' && ticks===12) document.documentElement.scrollHeight=6200;
  if (MODE==='timer-removal' && ticks===8) fireRemoval();
+ if (MODE==='scroll-removal-churn' && removed && churned<3) { churned++; global.__removalCb([{removedNodes:[sibling]}]); }
  f();
 };
 Promise.resolve(PROBE).then(x=>console.log(x));
@@ -321,6 +326,20 @@ def test_scroll_step_removal_stays_unmeasurable() -> None:
     assert not payload.get('temporalMotion'), payload
     assert payload['unmeasurableTargets'][0]['removal']['sinceScrollMs'] == 0, payload
     assert payload['unmeasurableTargets'][0]['removal']['timed'] is False, payload
+
+
+def test_scroll_caused_removal_is_not_reclassified_by_selector_churn() -> None:
+    # Modified by IMSsensory (fork) - fork patch 78 (Codex SE2): the
+    # candidate is removed BY the go(max) step (own receipt timed=false),
+    # then other nodes with the same selector churn at rest. The own
+    # receipt decides: unmeasurable, never confirmedTimeOnly.
+    payload = _execute_browser_probe('scroll-removal-churn')
+    assert not payload.get('temporalMotion'), payload
+    assert payload.get('unmeasurableTargets'), payload
+    row = payload['unmeasurableTargets'][0]
+    assert row['removal']['timed'] is False, payload
+    assert row['removal']['sinceScrollMs'] == 0, payload
+    assert row['removal']['sameSelectorTimedRemovals'] >= 1, payload
 
 
 def test_missing_probe_target_cannot_disappear_into_a_pass() -> None:
