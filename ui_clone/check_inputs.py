@@ -257,7 +257,10 @@ CHECK_INPUTS: dict[str, CheckInputs] = {
     "invalidation": _ci(),
     # ── whole-impl identity / scope ──
     "impl-url-guard": _ci(BROAD),
-    "impl-scope": _ci(BROAD),
+    # Modified by IMSsensory (fork): latka 82 (IMSsensory) - impl-scope diffs
+    # git HEAD against ref/iteration-baseline-sha.txt; both are inputs
+    # (HEAD via GIT_HEAD_INPUT_CHECKS).
+    "impl-scope": _ci(BROAD, ("iteration-baseline-sha.txt",)),
     # ── entry / config ──
     "entry-coherence": _ci(ENTRY + PKG),
     "runtime-env": _ci(JS + ENTRY + PKG),
@@ -719,6 +722,49 @@ def _hash_file_content(hasher: object, path: Path, size: int) -> None:
             hasher.update(chunk)  # type: ignore[attr-defined]
 
 
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) - git HEAD as an input.
+# Checks whose verdict depends on the commit the impl root is at. The hash
+# carries `git rev-parse HEAD`; the mtime sweep carries the HEAD, ref and
+# packed-refs files. No repository is a stable token (the producer itself
+# fails then).
+GIT_HEAD_INPUT_CHECKS: frozenset[str] = frozenset({"impl-scope"})
+
+
+def _git(root: str | Path | None, *args: str) -> str:
+    import subprocess
+
+    if root is None:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_head_state(root: str | Path | None) -> str:
+    return _git(root, "rev-parse", "HEAD") or "NO-GIT-HEAD"
+
+
+def _git_head_files(root: str | Path | None) -> list[Path]:
+    names = ["HEAD", "packed-refs"]
+    ref = _git(root, "symbolic-ref", "-q", "HEAD")
+    if ref:
+        names.append(ref)
+    out: list[Path] = []
+    for name in names:
+        raw = _git(root, "rev-parse", "--git-path", name)
+        if not raw:
+            continue
+        path = Path(raw) if Path(raw).is_absolute() else Path(root or ".") / raw
+        if path.is_file():
+            out.append(path)
+    return out
+
+
 def compute_check_input_hash(
     impl_root: str | Path | None, ref_dir: str | Path | None, check_id: str
 ) -> str | None:
@@ -753,6 +799,9 @@ def compute_check_input_hash(
             )
     entries.sort(key=lambda kv: kv[0])
     h = hashlib.sha256()
+    # Modified by IMSsensory (fork): latka 82 (IMSsensory) - git HEAD.
+    if check_id in GIT_HEAD_INPUT_CHECKS:
+        h.update(b"git/HEAD\0" + _git_head_state(impl_root).encode() + b"\0")
     for key, p in entries:
         h.update(key.encode("utf-8"))
         h.update(b"\0")
@@ -803,6 +852,9 @@ def newest_input_mtime(
                 ref_files.append(
                     (str(policy_script.relative_to(Path(ref_dir).resolve())), policy_script)
                 )
+        # Modified by IMSsensory (fork): latka 82 (IMSsensory) - git HEAD.
+        if check_id in GIT_HEAD_INPUT_CHECKS:
+            ref_files = [*ref_files, *(("git/" + p.name, p) for p in _git_head_files(impl_root))]
         for _rel, p in (*impl_files, *ref_files):
             try:
                 newest = max(newest, p.stat().st_mtime)

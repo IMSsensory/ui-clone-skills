@@ -642,3 +642,49 @@ def test_latka68_missing_dispatcher_file_is_stable_not_a_crash(
     first = check_iteration._dispatcher_revision()
     assert first == check_iteration._dispatcher_revision()
     assert len(first) == 64
+
+
+
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) tests. A transient
+# artifact state at rc=0 is not a failure; rc != 0 still is; only an exact
+# pre-latka-82 rc=0 receipt is cleared.
+def test_latka82_initialized_rc0_is_transient_and_never_pauses(tmp_path: Path) -> None:
+    from ui_clone import check_iteration
+
+    art = {"status": "initialized", "baselineSha": "abc"}
+    assert check_iteration.classify(art, 0, True) == "transient"
+    assert check_iteration.classify(art, 1, True) == "implementation"
+    for _ in range(3):
+        check_iteration.record_attempt(tmp_path, "impl-scope", "fp", art, 0, True)
+    assert not check_iteration.should_pause(tmp_path, "impl-scope", "fp")
+    for _ in range(2):
+        check_iteration.record_attempt(tmp_path, "impl-scope", "fp", art, 1, True)
+    assert check_iteration.should_pause(tmp_path, "impl-scope", "fp")
+
+
+@pytest.mark.parametrize(("rc", "status", "cleared"), [
+    (0, "initialized", True), (1, "initialized", False), (0, "fail", False),
+])
+def test_latka82_transient_reset_only_exact_rc0_receipt(
+    tmp_path: Path, rc: int, status: str, cleared: bool
+) -> None:
+    import hashlib
+    import json
+
+    from ui_clone import check_iteration
+
+    artifact = tmp_path / "impl-scope.json"
+    artifact.write_text(json.dumps({"status": status, "baselineSha": "abc"}))
+    receipt = check_iteration._receipt(tmp_path, "impl-scope")
+    receipt.parent.mkdir(parents=True)
+    signature = hashlib.sha256(json.dumps(
+        ["implementation", rc, check_iteration._stable(json.loads(artifact.read_text()))],
+        sort_keys=True,
+    ).encode()).hexdigest()
+    receipt.write_text(json.dumps({
+        "checkId": "impl-scope", "inputHash": "fp", "failureSignature": signature,
+        "category": "implementation", "attempts": 2, "status": "needs-diagnosis",
+    }))
+    rc_cli = check_iteration.main(["transient-reset", str(tmp_path), "impl-scope", str(artifact)])
+    assert (rc_cli == 0) is cleared
+    assert receipt.exists() is not cleared

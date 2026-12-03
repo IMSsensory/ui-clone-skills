@@ -592,6 +592,20 @@ except Exception:
     echo "  → $cid: $_latka62_note; dispatching (no-progress guard does not apply)" >&2
     _retry_guard=0
   fi
+  # Modified by IMSsensory (fork): latka 82 (IMSsensory) - a receipt built
+  # from rc=0 runs on a transient artifact state (impl-scope "initialized")
+  # is cleared, and a row the Python gate calls stale (its sidecar-less
+  # mtime path) is dispatched once so both judge the same artifact.
+  if [ "$_retry_guard" -eq 3 ] \
+    && _latka82_note=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_iteration transient-reset "$REF_DIR" "$cid" "$art" 2>/dev/null); then
+    echo "  ↺ $cid: $_latka82_note; dispatching (no-progress guard does not apply)" >&2
+    _retry_guard=0
+  fi
+  if [ "$_retry_guard" -eq 3 ] \
+    && PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_iteration stale-by-gate "$REF_DIR" "$cid" "$IMPL_ROOT" "$art" >/dev/null 2>&1; then
+    echo "  ↺ $cid: stale-by-gate -> rerun" >&2
+    _retry_guard=0
+  fi
   if [ "$_retry_guard" -eq 3 ]; then
     echo "  → $cid: NO_PROGRESS — two identical failures with unchanged inputs; inspect iteration-retries/*.json and diagnose before retrying." >&2
     FAIL=$((FAIL + 1))

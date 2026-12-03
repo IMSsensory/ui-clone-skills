@@ -14,11 +14,16 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+# Modified by IMSsensory (fork): ref-screenshot-asset.json left the key. It is the
+# output of an IMPL gate (implRoot, scanned impl files, unique hashes of the
+# sections/impl and sections/diff crops), rewritten by every verify run, so it moved
+# the key between two runs with identical code and reference (es27 vs es28).
+# section-capture-policy.json joined: it shapes the capture env of every pass.
 REFERENCE_FILES = (
     'extracted.json', 'transition-spec.json', 'runtime-spec.json', 'section-map.json',
     'asset-substitution.json', 'paid-features.json', 'responsive-spec.json',
     'capture-inventory.json', 'dom.html', 'styles.css', 'computed-styles.json',
-    'ref-screenshot-asset.json',
+    'section-capture-policy.json',
 )
 REFERENCE_OUTPUTS = (
     'ref-sections.json', 'ref-runtime-sections.json', 'ref-scroll-positions.json',
@@ -34,7 +39,9 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
-def cache_key(out: Path, url: str, env: Mapping[str, str]) -> str:
+# Modified by IMSsensory (fork): key_parts() builds the payload, cache_key() hashes
+# it, explain() logs one digest per component so a miss names what moved.
+def key_parts(out: Path, url: str, env: Mapping[str, str]) -> dict:
     roots = {out.resolve()}
     if env.get('REF_ROOT_DIR'):
         roots.add(Path(env['REF_ROOT_DIR']).resolve())
@@ -61,21 +68,152 @@ def cache_key(out: Path, url: str, env: Mapping[str, str]) -> str:
         for path in sorted(directory.rglob('*')):
             if path.is_file() and path.suffix in ('.py', '.sh', '.js'):
                 inputs[str(path.relative_to(ROOT))] = digest(path)
+    # Modified by IMSsensory (fork): SECTION_REFERENCE_CACHE_KEEP (retention) is not
+    # capture env; EXCLUDE_SELECTORS masks regions of every crop, so it is capture
+    # env like DYNAMIC_SELECTORS, and no listed prefix covered it.
     settings = {key: value for key, value in env.items()
                 if key.startswith(('VIEW', 'SECTION_', 'WAIT_', 'SKIP_', 'AGENT_BROWSER_',
                                    'DYNAMIC_', 'NO_', 'UI_CLONE_', 'MOTION_', 'PRESCROLL',
                                    'SCROLL_', 'AE_', 'DSSIM_', 'AUTO_MOTION_'))
                 and key not in ('SECTION_FROZEN_RUN_NONCE', 'SECTION_REFERENCE_CACHE',
+                                'SECTION_REFERENCE_CACHE_KEEP',
                                 'UI_CLONE_REF_FROZEN_TTL_SEC')}
     settings['EXCLUDE_DYNAMIC'] = env.get('EXCLUDE_DYNAMIC', '1')
+    settings['EXCLUDE_SELECTORS'] = env.get('EXCLUDE_SELECTORS', '')
     ttl = min(86400, max(1, int(env.get('UI_CLONE_REF_FROZEN_TTL_SEC', '3600'))))
     # Modified by IMSsensory (fork): no wall-clock expiryWindow in the key. The
     # window rolled the key at every TTL boundary, so an entry seeded at 14:59
     # was unreachable at 15:00. Expiry is still enforced: restore() refuses an
     # entry whose own creation age is >= ttl, and save() replaces such an entry.
-    payload = {'schema': 1, 'url': url, 'inputs': inputs, 'settings': settings,
-               'ttl': ttl}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return {'schema': 1, 'url': url, 'inputs': inputs, 'settings': settings,
+            'ttl': ttl}
+
+
+# Modified by IMSsensory (fork): key = sha256 of key_parts(); helpers below log the
+# components, compare them with the newest entry and prune old entries.
+def digest_parts(parts: Mapping) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def cache_key(out: Path, url: str, env: Mapping[str, str]) -> str:
+    return digest_parts(key_parts(out, url, env))
+
+
+def _short(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _split_inputs(parts: Mapping) -> tuple[dict, dict]:
+    """Code inputs are repo-relative paths; reference inputs are absolute."""
+    inputs = parts.get('inputs') or {}
+    code = {k: v for k, v in inputs.items() if not Path(k).is_absolute()}
+    ref = {k: v for k, v in inputs.items() if Path(k).is_absolute()}
+    return code, ref
+
+
+def component_digests(parts: Mapping) -> dict:
+    """Short digest per key component: ref url, capture code, reference inputs, env, ttl."""
+    code, ref = _split_inputs(parts)
+    settings = parts.get('settings') or {}
+    return {'url': _short(parts.get('url')), 'code': f'{len(code)}:{_short(code)}',
+            'refInputs': f'{len(ref)}:{_short(ref)}',
+            'settings': f'{len(settings)}:{_short(settings)}', 'ttl': str(parts.get('ttl'))}
+
+
+def describe_change(old: Mapping, new: Mapping) -> str:
+    changed = []
+    if old.get('url') != new.get('url'):
+        changed.append('url')
+    for index, label in ((0, 'code'), (1, 'refInputs')):
+        before, after = _split_inputs(old)[index], _split_inputs(new)[index]
+        names = sorted(name for name in set(before) | set(after)
+                       if before.get(name) != after.get(name))
+        if names:
+            shown = ', '.join(Path(name).name for name in names[:5])
+            changed.append(f'{label}[{len(names)}: {shown}]')
+    before_env, after_env = old.get('settings') or {}, new.get('settings') or {}
+    names = sorted(name for name in set(before_env) | set(after_env)
+                   if before_env.get(name) != after_env.get(name))
+    if names:
+        changed.append(f'settings[{", ".join(names)}]')
+    if old.get('ttl') != new.get('ttl'):
+        changed.append('ttl')
+    return 'changed: ' + '; '.join(changed) if changed else 'no component changed'
+
+
+def _newest_parts(base: Path, skip: str):
+    best = None
+    if not base.is_dir():
+        return None
+    for path in base.iterdir():
+        if (path.name == skip or path.name.startswith('.') or path.is_symlink()
+                or not path.is_dir()):
+            continue
+        try:
+            manifest = json.loads((path / 'manifest.json').read_text())
+            created = float(manifest['created'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if best is None or created > best[0]:
+            best = (created, path.name, manifest.get('keyParts'))
+    return None if best is None else (best[1], best[2])
+
+
+def explain(out: Path, url: str, env: Mapping[str, str]) -> str:
+    parts = key_parts(out, url, env)
+    key = digest_parts(parts)
+    line = (f'section-compare-frozen: reference cache key={key[:12]} components: '
+            + ' '.join(f'{name}={value}' for name, value in component_digests(parts).items()))
+    base = out / '.section-reference-cache'
+    target = base / key
+    if (target / 'manifest.json').is_file():
+        line += '; entry ' + ('live' if _live_entry(target, env_ttl(env)) else 'expired')
+    else:
+        line += '; no entry for this key'
+    newest = _newest_parts(base, key)
+    if newest is not None:
+        name, old = newest
+        line += (f'; vs newest entry {name[:12]}: '
+                 + (describe_change(old, parts) if old else 'entry predates the component log'))
+    return line
+
+
+def prune(base: Path, ttl: int, keep: int, current: str | None = None) -> list:
+    """Drop expired entries and stale temp dirs, then keep only the newest `keep`."""
+    now = time.time()
+    removed: list = []
+    live: list = []
+    for path in sorted(base.iterdir()):
+        if path.is_symlink() or not path.is_dir():
+            continue
+        if path.name.startswith(('.pending-', '.expired-')):
+            try:
+                stale = now - path.stat().st_mtime >= max(ttl, 3600)
+            except OSError:
+                continue
+            if stale:
+                shutil.rmtree(path, ignore_errors=True)
+                removed.append(path.name)
+            continue
+        if path.name.startswith('.'):
+            continue
+        if path.name == current:
+            live.append((float('inf'), path))
+            continue
+        try:
+            created = float(json.loads((path / 'manifest.json').read_text())['created'])
+        except (OSError, ValueError, KeyError, TypeError):
+            created = None
+        if created is None or not 0 <= now - created < ttl:
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path.name)
+        else:
+            live.append((created, path))
+    live.sort(key=lambda item: item[0], reverse=True)
+    for _created, path in live[max(1, keep):]:
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path.name)
+    return removed
 
 
 def allowed(name: str) -> bool:
@@ -143,7 +281,10 @@ def _live_entry(target: Path, ttl: int) -> bool:
 # Modified by IMSsensory (fork): seed audit stored in the manifest; an EXPIRED
 # (or unreadable) entry for the same key is replaced, because keys no longer roll
 # hourly. A live entry is still never refreshed or overwritten.
-def save(out: Path, key: str, seed: Mapping | None = None, ttl: int = 3600) -> bool:
+# Modified by IMSsensory (fork): parts (the key payload) lands in the manifest for
+# explain(); after a successful write, expired and surplus entries are pruned.
+def save(out: Path, key: str, seed: Mapping | None = None, ttl: int = 3600,
+         parts: Mapping | None = None, keep: int = 3) -> bool:
     base = out / '.section-reference-cache'
     base.mkdir(exist_ok=True)
     target = base / key
@@ -168,10 +309,12 @@ def save(out: Path, key: str, seed: Mapping | None = None, ttl: int = 3600) -> b
             dest = temporary / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(out / name, dest)
+        # Modified by IMSsensory (fork): keyParts stored; prune after the write.
         (temporary / 'manifest.json').write_text(json.dumps(
             {'schema': 1, 'key': key, 'created': time.time(), 'files': files,
-             'seed': dict(seed or {})}))
+             'seed': dict(seed or {}), 'keyParts': dict(parts or {})}))
         temporary.rename(target)
+        prune(base, ttl, keep, key)
         return True
     finally:
         if temporary.exists():
@@ -227,6 +370,11 @@ _FAILING = ('fail', 'saturated')
 
 def env_ttl(env: Mapping[str, str]) -> int:
     return min(86400, max(0, int(env.get('UI_CLONE_REF_FROZEN_TTL_SEC', '3600'))))
+
+
+# Modified by IMSsensory (fork): cap on entries kept after a write (newest first).
+def env_keep(env: Mapping[str, str]) -> int:
+    return min(50, max(1, int(env.get('SECTION_REFERENCE_CACHE_KEEP', '3'))))
 
 
 def group_dirs(out: Path) -> list[Path]:
@@ -385,9 +533,15 @@ def main() -> int:
     if mode == 'key':
         print(cache_key(out, value, os.environ))
         return 0
+    # Modified by IMSsensory (fork): one stdout line with the key components.
+    if mode == 'explain':
+        print(explain(out, value, os.environ))
+        return 0
     if mode == 'save':
         try:
-            return 0 if save(out, value, None, env_ttl(os.environ)) else 1
+            # Modified by IMSsensory (fork): retention cap from env.
+            return 0 if save(out, value, None, env_ttl(os.environ),
+                             keep=env_keep(os.environ)) else 1
         except OSError:
             return 1
     if mode == 'snapshot':
@@ -403,10 +557,20 @@ def main() -> int:
             print('section-compare-frozen: reference cache NOT saved: bad rc arguments')
             return 1
         ok, reason, seed = seed_decision(out, pass1_rc, calib_rc, os.environ)
+        # Modified by IMSsensory (fork): optional 6th argument (ref url) lets the entry
+        # store its key components; parts that no longer hash to the key (inputs
+        # moved during the run) are flagged in the reason and in the manifest.
+        parts = None
+        if len(sys.argv) > 6:
+            parts = key_parts(out, sys.argv[6], os.environ)
+            if digest_parts(parts) != value:
+                reason += '; key inputs moved during the run'
+                parts = {**parts, 'movedDuringRun': True}
         saved = False
         if ok:
             try:
-                saved = save(out, value, seed, env_ttl(os.environ))
+                saved = save(out, value, seed, env_ttl(os.environ), parts,
+                             env_keep(os.environ))
             except OSError:
                 saved = False
             if not saved:
@@ -415,6 +579,10 @@ def main() -> int:
         print(f'section-compare-frozen: reference cache {"saved" if saved else "NOT saved"} '
               f'(pass1 rc={pass1_rc}, pass2a rc={calib_rc}, key={value[:12]}): {reason}; '
               f'tolerated dynamic FAIL rows: {tolerated}')
+        # Modified by IMSsensory (fork): components ride on the line the run log keeps.
+        if parts is not None:
+            print('section-compare-frozen: reference cache key components: '
+                  + ' '.join(f'{name}={val}' for name, val in component_digests(parts).items()))
         return 0 if saved else 1
     ttl = env_ttl(os.environ)
     if not restore(out, value, ttl):

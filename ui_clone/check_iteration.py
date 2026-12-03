@@ -48,6 +48,10 @@ def select_rows(rows: list[str], requested: set[str], changed: list[str] | None)
     return ["\t".join(f if f[1] in selected else ["DEFERRED", *f[1:]]) for f in fields]
 
 
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) - transient states.
+TRANSIENT_ARTIFACT_STATES = frozenset({"initialized"})
+
+
 def classify(artifact: dict | None, rc: int, fresh: bool) -> str:
     if rc in (124, 126, 127, 137, 143):
         return "infrastructure"
@@ -63,6 +67,11 @@ def classify(artifact: dict | None, rc: int, fresh: bool) -> str:
             if any(x in detail for x in ("measurement", "capture", "autoplay", "unmeasurable"))
             else "infrastructure"
         )
+    # Modified by IMSsensory (fork): latka 82 (IMSsensory) - a producer that
+    # exits 0 on a transient state (impl-scope wrote its baseline) has not
+    # failed a measurement; it never counts toward NO_PROGRESS.
+    if status in TRANSIENT_ARTIFACT_STATES and rc == 0:
+        return "transient"
     if status in ("pass", "warn", "skip") and rc == 0:
         return "pass"
     return "implementation"
@@ -211,7 +220,8 @@ def record_attempt(
         if old.get("inputHash") == fingerprint and old.get("failureSignature") == signature
         else 1
     )
-    if category == "pass":
+    # Modified by IMSsensory (fork): latka 82 (IMSsensory) - transient too.
+    if category in ("pass", "transient"):
         attempts = 0
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -256,6 +266,42 @@ def _dispatcher_revision() -> str:
             digest = "MISSING"
         parts.append([rel, digest])
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) - dispatcher helpers.
+def _latka82_transient_reset(ref: Path, cid: str, artifact_path: Path) -> str | None:
+    """Remove a pre-latka-82 receipt built from rc=0 transient-state runs."""
+    receipt = _receipt(ref, cid)
+    rec = _read(receipt)
+    if not receipt.is_file() or rec.get("category") != "implementation":
+        return None
+    artifact = _read_artifact(artifact_path)
+    status = artifact.get("status") if isinstance(artifact, dict) else None
+    if status not in TRANSIENT_ARTIFACT_STATES:
+        return None
+    signature = hashlib.sha256(
+        json.dumps(["implementation", 0, _stable(artifact)], sort_keys=True).encode()
+    ).hexdigest()
+    if rec.get("failureSignature") != signature:
+        return None
+    receipt.unlink()
+    return f"retry record cleared (transient artifact state {status!r} at rc=0)"
+
+
+def _latka82_stale_by_gate(ref: Path, cid: str, impl: str, artifact_path: Path) -> bool:
+    """The Python gate's own staleness verdict for one registered row."""
+    from ui_clone.gates.verification_plan import _registered_check_is_stale
+
+    spec = get_check_inputs(cid)
+    if spec is None or not artifact_path.is_file():
+        return False
+    impl_root = Path(impl) if spec.impl and impl else None
+    if spec.impl and impl_root is None:
+        return True
+    try:
+        return bool(_registered_check_is_stale(ref, impl_root, cid, artifact_path))
+    except OSError:
+        return True
 
 
 def main(args: list[str]) -> int:
@@ -314,6 +360,15 @@ def main(args: list[str]) -> int:
             receipt["dispatchId"] = dispatch_id
         (ref / "iteration-receipt.json").write_text(json.dumps(receipt) + "\n")
         return 0
+    # Modified by IMSsensory (fork): latka 82 (IMSsensory) - dispatcher helpers.
+    if command == "transient-reset" and len(rest) == 2:
+        note = _latka82_transient_reset(ref, rest[0], Path(rest[1]))
+        if note is None:
+            return 1
+        print(note)
+        return 0
+    if command == "stale-by-gate" and len(rest) == 3:
+        return 0 if _latka82_stale_by_gate(ref, rest[0], rest[1], Path(rest[2])) else 1
     cid, impl, script, ref_url, impl_url, *extra = rest
     try:
         inputs = compute_check_input_hash(impl, ref, cid)

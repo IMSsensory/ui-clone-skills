@@ -606,3 +606,71 @@ def test_latka67_capture_artifact_inventory_hash_tracks_hover_fallback(
     assert present != absent
     assert changed != present
     assert removed == absent
+
+
+
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) tests. impl-scope
+# fingerprints git HEAD and its baseline file.
+def _latka82_repo(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    impl = repo / "impl"
+    (impl / "src").mkdir(parents=True)
+    (impl / "src" / "App.tsx").write_text("export default 1\n")
+    (impl / "package.json").write_text("{}\n")
+    (repo / "README.md").write_text("v1\n")
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    (ref / "iteration-baseline-sha.txt").write_text("x\n")
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+             "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True,
+        )
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "one")
+    return repo, impl, ref, git
+
+
+def test_latka82_impl_scope_hash_moves_with_head_and_needs_baseline(tmp_path) -> None:
+    import pytest as _pytest
+
+    from ui_clone import check_inputs
+
+    repo, impl, ref, git = _latka82_repo(tmp_path)
+    first = check_inputs.compute_check_input_hash(impl, ref, "impl-scope")
+    assert first == check_inputs.compute_check_input_hash(impl, ref, "impl-scope")
+    (repo / "README.md").write_text("v2\n")
+    git("commit", "-qam", "two")
+    assert check_inputs.compute_check_input_hash(impl, ref, "impl-scope") != first
+    (ref / "iteration-baseline-sha.txt").unlink()
+    with _pytest.raises(check_inputs.InputFingerprintUnavailable):
+        check_inputs.compute_check_input_hash(impl, ref, "impl-scope")
+    assert check_inputs.newest_input_mtime(impl, ref, "impl-scope") is None
+
+
+def test_latka82_impl_scope_mtime_sees_a_new_commit(tmp_path) -> None:
+    import os
+
+    from ui_clone import check_inputs
+
+    repo, impl, ref, git = _latka82_repo(tmp_path)
+    for p in [*impl.rglob("*"), ref / "iteration-baseline-sha.txt"]:
+        os.utime(p, (1_000_000, 1_000_000))
+    for p in check_inputs._git_head_files(impl):
+        os.utime(p, (1_000_000, 1_000_000))
+    assert check_inputs.newest_input_mtime(impl, ref, "impl-scope") == 1_000_000
+    (repo / "README.md").write_text("v2\n")
+    git("commit", "-qam", "two")
+    assert check_inputs.newest_input_mtime(impl, ref, "impl-scope") > 1_000_000
+
+
+def test_latka82_other_checks_do_not_hash_git_head(tmp_path) -> None:
+    from ui_clone import check_inputs
+
+    assert check_inputs.GIT_HEAD_INPUT_CHECKS == frozenset({"impl-scope"})

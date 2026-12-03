@@ -3814,3 +3814,128 @@ def test_latka70_inventory_runs_even_when_hover_state_compare_fails(tmp_path: Pa
     assert "SKIPPED_DEP" not in output, output
     order = (ref / "order").read_text().split()
     assert order == ["runtime-env", "hover-state-compare", "capture-artifact-inventory"], output
+
+
+
+# Modified by IMSsensory (fork): latka 82 (IMSsensory) tests. es29: impl-scope
+# initialized twice (baseline deleted by the runner), then a new commit and no
+# baseline -> the row runs. A row the gate calls stale (no sidecar, touched
+# input) reruns once, then NO_PROGRESS holds again.
+def _latka82_scope_setup(tmp_path: Path) -> tuple[Path, Path, Path, object]:
+    root = _project_root()
+    repo = tmp_path / "repo"
+    impl = repo / "impl"
+    _make_impl_root(impl)
+    (repo / "README.md").write_text("v1\n", encoding="utf-8")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+             "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "one")
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    (ref / ".impl-root").write_text(str(impl) + "\n", encoding="utf-8")
+    (ref / "verification-plan.json").write_text(json.dumps({
+        "schemaVersion": 1,
+        "requiredChecks": [{
+            "id": "impl-scope",
+            "script": str(root / "skills" / "visual-debug" / "scripts" / "impl-scope-check.sh"),
+            "produces": "impl-scope.json",
+            "severity": "block",
+        }],
+    }), encoding="utf-8")
+    return root, ref, repo, git
+
+
+def _latka82_runner_reset(ref: Path) -> None:
+    # tmp/dbg/run-es29.sh line 11: sidecars and the impl-scope baseline removed.
+    for path in [*ref.glob(".checkhash__*"), ref / "iteration-baseline-sha.txt",
+                 ref / "iteration-baseline-dirty.json"]:
+        path.unlink(missing_ok=True)
+
+
+def test_latka82_es29_new_head_without_baseline_runs_impl_scope(tmp_path: Path) -> None:
+    root, ref, repo, git = _latka82_scope_setup(tmp_path)
+    for _ in range(2):
+        _latka82_runner_reset(ref)
+        proc = _latka62_run(root, ref)
+        assert json.loads((ref / "impl-scope.json").read_text())["status"] == "initialized", (
+            proc.stdout + proc.stderr
+        )
+    (repo / "README.md").write_text("v2\n", encoding="utf-8")
+    git("commit", "-qam", "two")
+    _latka82_runner_reset(ref)
+    third = _latka62_run(root, ref)
+    output = third.stdout + third.stderr
+    assert "impl-scope: NO_PROGRESS" not in output, output
+    assert "▶ impl-scope" in output, output
+    artifact = json.loads((ref / "impl-scope.json").read_text())
+    assert artifact["baselineSha"] == git("rev-parse", "HEAD")
+
+
+def test_latka82_new_commit_busts_cached_impl_scope_pass(tmp_path: Path) -> None:
+    root, ref, repo, git = _latka82_scope_setup(tmp_path)
+    _latka62_run(root, ref)  # initialized, baseline written
+    second = _latka62_run(root, ref)
+    assert json.loads((ref / "impl-scope.json").read_text())["status"] == "pass", (
+        second.stdout + second.stderr
+    )
+    third = _latka62_run(root, ref)
+    assert "↷ impl-scope: cached (inputhash" in third.stdout, third.stdout + third.stderr
+    (repo / "README.md").write_text("v2\n", encoding="utf-8")
+    git("commit", "-qam", "outside impl")
+    fourth = _latka62_run(root, ref)
+    assert "▶ impl-scope" in fourth.stdout, fourth.stdout + fourth.stderr
+    assert json.loads((ref / "impl-scope.json").read_text())["status"] == "fail"
+
+
+def _latka82_stale_setup(tmp_path: Path) -> tuple[Path, Path]:
+    cid = "capture-artifact-inventory"
+    root, ref = _latka62_setup(tmp_path, cid, cid + ".json", "status-fail-rc1")
+    (tmp_path / "impl" / "public").mkdir()
+    (tmp_path / "impl" / "public" / "robots.txt").write_text("x\n", encoding="utf-8")
+    for name in ("regions.json", "section-map.json", "transition-spec.json",
+                 "hover-fallback.json"):
+        (ref / name).write_text("{}\n", encoding="utf-8")
+    return root, ref
+
+
+def test_latka82_stale_by_gate_reruns_once_then_no_progress_holds(tmp_path: Path) -> None:
+    root, ref = _latka82_stale_setup(tmp_path)
+    cid = "capture-artifact-inventory"
+    for _ in range(2):
+        _latka62_run(root, ref)
+    assert json.loads(_latka62_receipt(ref, cid).read_text())["attempts"] == 2
+    # Runner: sidecars removed, an input touched (content unchanged).
+    for sidecar in ref.glob(".checkhash__*"):
+        sidecar.unlink()
+    future = time.time() + 30
+    os.utime(ref / "transition-spec.json", (future, future))
+    third = _latka62_run(root, ref)
+    output = third.stdout + third.stderr
+    assert f"↺ {cid}: stale-by-gate -> rerun" in output, output
+    assert f"{cid}: NO_PROGRESS" not in output, output
+    assert _latka62_runs(ref) == 3
+    fourth = _latka62_run(root, ref)
+    output = fourth.stdout + fourth.stderr
+    assert f"{cid}: NO_PROGRESS" in output, output
+    assert "stale-by-gate" not in output, output
+    assert _latka62_runs(ref) == 3
+
+
+def test_latka82_identical_failures_unchanged_inputs_still_no_progress(
+    tmp_path: Path,
+) -> None:
+    root, ref = _latka82_stale_setup(tmp_path)
+    cid = "capture-artifact-inventory"
+    outputs = [_latka62_run(root, ref) for _ in range(3)]
+    third = outputs[2].stdout + outputs[2].stderr
+    assert f"{cid}: NO_PROGRESS" in third, third
+    assert "stale-by-gate" not in third and "↺" not in third, third
+    assert _latka62_runs(ref) == 2

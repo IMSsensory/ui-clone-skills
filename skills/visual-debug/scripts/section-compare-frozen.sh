@@ -93,6 +93,11 @@ _cache_key=""
 _cache_hit=0
 if [ "${SECTION_REFERENCE_CACHE:-1}" = "1" ] && [ -f "$_CACHE_HELPER" ]; then
   _cache_key="$(EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" key "$OUT_DIR" "$REF_URL")" || _cache_key=""
+  # Modified by IMSsensory (fork): log the key components and, against the newest
+  # entry, which component moved, so a cache miss is diagnosable from the run log.
+  if [ -n "$_cache_key" ]; then
+    EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" explain "$OUT_DIR" "$REF_URL" || true
+  fi
   if [ -n "$_cache_key" ] && python3 "$_CACHE_HELPER" restore "$OUT_DIR" "$_cache_key"; then
     _cache_hit=1
     echo "section-compare-frozen: validated reference/calibration cache hit; capturing implementation fresh"
@@ -314,7 +319,10 @@ fi
 # from the cached ref + ref-calib pixels, so a hit classifies every section the
 # same way as the run that seeded it.
 if [ -n "$_cache_key" ]; then
-  python3 "$_CACHE_HELPER" seed-save "$OUT_DIR" "$_cache_key" "$_pass1_rc" "$_calib_rc" || true
+  # Modified by IMSsensory (fork): ref url as 6th argument so the entry stores its key
+  # components (same env as the key call).
+  EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" seed-save "$OUT_DIR" \
+    "$_cache_key" "$_pass1_rc" "$_calib_rc" "$REF_URL" || true
 fi
 fi
 
