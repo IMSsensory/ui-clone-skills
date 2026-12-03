@@ -172,6 +172,8 @@ if [ "${SECTION_CAPTURE_IMPL_IS_REFERENCE:-0}" = "1" ]; then
   printf 'png-impl' > "$S/impl/hero.png"; echo '[{"name":"hero"}]' > "$S/impl-sections.json"
   echo '{"summary":{"pass":1,"fail":0,"skip":0},"sections":[{"name":"hero","status":"pass"}]}' > "$S/result.json"
   echo "stub self-pass"
+  # pass 2a (RECATCH_REF=0) rc is steerable, so the seed audit can refuse
+  [ "${RECATCH_REF:-0}" = "1" ] || exit "${L77E_PASS2A_RC:-0}"
   exit 0
 fi
 echo "stub pass 2b line 1"
@@ -194,15 +196,25 @@ def _frozen_tree(tmp_path: Path) -> tuple[Path, Path]:
     return scripts / 'section-compare-frozen.sh', out
 
 
-def _run(wrapper: Path, out: Path) -> list[str]:
+def _run(wrapper: Path, out: Path, extra_env: dict | None = None) -> list[str]:
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(('SECTION_', 'VIEWPORTS', 'UI_CLONE_'))}
+           if not key.startswith(('SECTION_', 'VIEWPORTS', 'UI_CLONE_', 'L77E_'))}
     env['SECTION_FROZEN_RUN_NONCE'] = 'l77c'
+    env.update(extra_env or {})
     proc = subprocess.run(['bash', str(wrapper), URL, URL, 'l77c', str(out)],
                           capture_output=True, text=True, env=env, timeout=120,
                           stdin=subprocess.DEVNULL)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return (proc.stdout + proc.stderr).splitlines()
+
+
+# Modified by IMSsensory (fork): latka 77e (IMSsensory) - tail -3 is checked
+# position by position (Codex FC4: any() accepted 6 of 6 orders).
+def _assert_tail3(tail: list[str], summary: str, explain: str, outcome: str) -> None:
+    assert len(tail) == 3, tail
+    assert tail[0].startswith(summary), tail
+    assert tail[1] == explain, tail
+    assert outcome in tail[2], tail
 
 
 def test_wrapper_writes_key_log_and_keeps_key_lines_in_tail3(tmp_path):
@@ -216,11 +228,9 @@ def test_wrapper_writes_key_log_and_keeps_key_lines_in_tail3(tmp_path):
     assert 'section-compare-frozen: pass 1 attempt 1 rc=0' in lines
     assert 'section-compare-frozen: pass 2a rc=0' in lines
     assert any('reference cache saved' in line for line in lines), lines
-    tail = first[-3:]
-    assert explain[0] in tail, tail
-    assert any('reference cache saved' in line for line in tail), tail
-    assert any('pass 1 attempt 1 rc=0' in line and 'pass 2a rc=0' in line
-               for line in tail), tail
+    _assert_tail3(first[-3:],
+                  'section-compare-frozen: pass 1 attempt 1 rc=0; pass 2a rc=0; pass 2b rc=0',
+                  explain[0], 'reference cache saved')
     components = [line for line in lines if 'reference cache key components:' in line]
     assert len(components) == 1
     assert components[0].split('components: ', 1)[1] in explain[0]
@@ -230,6 +240,27 @@ def test_wrapper_writes_key_log_and_keeps_key_lines_in_tail3(tmp_path):
     assert not any('pass 1 attempt' in line for line in lines), lines  # overwritten
     assert any('reference cache key=' in line and 'entry live' in line for line in lines)
     assert any('cache hit' in line for line in lines), lines
-    tail = second[-3:]
-    assert any('reference cache key=' in line for line in tail), tail
-    assert any('cache hit' in line for line in tail), tail
+    explain = [line for line in lines if 'reference cache key=' in line]
+    assert len(explain) == 1, lines
+    _assert_tail3(second[-3:],
+                  'section-compare-frozen: pass 1 and pass 2a skipped (cache hit); pass 2b rc=0',
+                  explain[0],
+                  'section-compare-frozen: validated reference/calibration cache hit')
+
+
+# Modified by IMSsensory (fork): latka 77e (IMSsensory) - the third PASS 2B path:
+# the seed audit refuses (pass 2a rc=2), so the outcome line is NOT saved.
+def test_wrapper_not_saved_path_keeps_order_in_tail3(tmp_path):
+    wrapper, out = _frozen_tree(tmp_path)
+    log = out / 'sections' / 'section-compare-frozen-key.txt'
+
+    run = _run(wrapper, out, {'L77E_PASS2A_RC': '2'})
+    lines = log.read_text().splitlines()
+    explain = [line for line in lines if 'reference cache key=' in line]
+    assert len(explain) == 1, lines
+    assert 'section-compare-frozen: pass 2a rc=2' in lines
+    assert any('reference cache NOT saved' in line for line in lines), lines
+    assert not any('reference cache saved' in line for line in lines), lines
+    _assert_tail3(run[-3:],
+                  'section-compare-frozen: pass 1 attempt 1 rc=0; pass 2a rc=2; pass 2b rc=0',
+                  explain[0], 'reference cache NOT saved')

@@ -210,13 +210,37 @@ def test_two_line_agent_browser_output_does_not_kill_compare_with_sigpipe(tmp_pa
     assert "--session l83vtc-orig set viewport" in logged, logged
 
 
+def _logical_lines(code: str) -> list[tuple[int, str]]:
+    """Shell lines with backslash continuations joined, numbered by first line.
+
+    A comment line never continues (bash ignores a trailing backslash there),
+    so `ffmpeg \\` followed by its options on the next line is one command.
+    """
+    # Modified by IMSsensory (fork): latka 83b (IMSsensory) - join continuations
+    # before the -nostdin check (Codex HL5: `ffmpeg \` + options below slipped by).
+    joined: list[tuple[int, str]] = []
+    start, buf = 0, ""
+    for n, line in enumerate(code.splitlines(), 1):
+        if not buf:
+            start = n
+        stripped = line.rstrip()
+        if stripped.endswith("\\") and not (not buf and line.lstrip().startswith("#")):
+            buf += stripped[:-1] + " "
+            continue
+        joined.append((start, buf + line))
+        buf = ""
+    if buf:
+        joined.append((start, buf))
+    return joined
+
+
 def test_every_ffmpeg_in_video_transition_compare_ignores_stdin() -> None:
     code = VTC.read_text(encoding="utf-8")
     calls = [
         (n, line)
-        for n, line in enumerate(code.splitlines(), 1)
+        for n, line in _logical_lines(code)
         if re.search(r"\bffmpeg\s+-", line) and not line.lstrip().startswith("#")
     ]
     assert len(calls) >= 5, calls
-    missing = [(n, line.strip()) for n, line in calls if "-nostdin" not in line]
+    missing = [(n, " ".join(line.split())) for n, line in calls if "-nostdin" not in line]
     assert not missing, missing
