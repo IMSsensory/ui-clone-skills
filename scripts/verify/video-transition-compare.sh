@@ -3041,6 +3041,17 @@ PY
 # arc by less than the author's own arc tolerance and is left to the passage.
 # The latka 60 settling fields stay in target-noise-arc.json (schemaVersion 3)
 # with their meaning; bandSweepStatus is what latka 60 alone would decide.
+# Modified by IMSsensory (fork): latka 76 - limits of the latka 71 rule.
+# Power: the finish tolerance is absolute, floor(max_delta * (1 - band)) =
+# 14/14/13 frames (the author's arc_timing_verdict allows 18), so a 2x ramp
+# declines only when the doubling adds more than that: synthetic 10fps ramps
+# 6 -> 12 and 12 -> 24 stay provisional (deltas 0 and 12), 18 -> 36 and longer
+# decline. Phase cliff: a guard hit puts the finish at passage + max_delta + 1
+# or later, so one excursion above LATE_GUARD that crosses the window start
+# flips the verdict. es22 ref's 0.35 regression ends 3 rows before the window
+# and declines when moved one 10fps sample later. A continuous overhang
+# penalty would also pass the 40% repaint at f-080..091 (same peak and
+# duration), so the cliff is kept; the decline is fail-closed.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"

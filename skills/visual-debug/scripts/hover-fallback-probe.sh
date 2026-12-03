@@ -121,6 +121,28 @@ print(
       return Array.from(seen).sort();
     } catch (e) { return null; }
   };
+  // Modified by IMSsensory (fork): latka 74 (IMSsensory) - Codex XA1: the
+  // keyframe properties per running animation name, so the verdict can tell
+  // an animation the hover started from one already running before it.
+  const animPropsByName = (n) => {
+    try {
+      if (!n || typeof n.getAnimations !== "function") return null;
+      const out = {};
+      for (const an of n.getAnimations()) {
+        if (typeof an.animationName !== "string") continue;
+        const seen = new Set(out[an.animationName] || []);
+        const eff = an.effect;
+        const kfs = eff && typeof eff.getKeyframes === "function" ? eff.getKeyframes() : [];
+        for (const kf of kfs) {
+          for (const p of Object.keys(kf)) {
+            if (p !== "offset" && p !== "computedOffset" && p !== "easing" && p !== "composite") seen.add(p);
+          }
+        }
+        out[an.animationName] = Array.from(seen).sort();
+      }
+      return out;
+    } catch (e) { return null; }
+  };
   const affectedOf = (root) => {
     if (!affectedSel || !root) return null;
     let set = [];
@@ -133,7 +155,7 @@ print(
     const ar = a.getBoundingClientRect();
     const ac = getComputedStyle(a);
     return { width: ar.width, height: ar.height, transform: ac.transform,
-             animationName: ac.animationName, animationProps: animProps(a),
+             animationName: ac.animationName, animationProps: animProps(a), animationPropsByName: animPropsByName(a),
              opacity: parseFloat(ac.opacity) };
   };
   const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -279,7 +301,7 @@ print(
     const c = getComputedStyle(el);
     return { width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
              opacity: parseFloat(c.opacity), transform: c.transform,
-             animationName: c.animationName, animationProps: animProps(el), affected: snapAffected(el) };
+             animationName: c.animationName, animationProps: animProps(el), animationPropsByName: animPropsByName(el), affected: snapAffected(el) };
   };
   const before = snap();
   const targets = [el];
@@ -397,6 +419,28 @@ print(
       return Array.from(seen).sort();
     } catch (e) { return null; }
   };
+  // Modified by IMSsensory (fork): latka 74 (IMSsensory) - Codex XA1: the
+  // keyframe properties per running animation name, so the verdict can tell
+  // an animation the hover started from one already running before it.
+  const animPropsByName = (n) => {
+    try {
+      if (!n || typeof n.getAnimations !== "function") return null;
+      const out = {};
+      for (const an of n.getAnimations()) {
+        if (typeof an.animationName !== "string") continue;
+        const seen = new Set(out[an.animationName] || []);
+        const eff = an.effect;
+        const kfs = eff && typeof eff.getKeyframes === "function" ? eff.getKeyframes() : [];
+        for (const kf of kfs) {
+          for (const p of Object.keys(kf)) {
+            if (p !== "offset" && p !== "computedOffset" && p !== "easing" && p !== "composite") seen.add(p);
+          }
+        }
+        out[an.animationName] = Array.from(seen).sort();
+      }
+      return out;
+    } catch (e) { return null; }
+  };
   const affectedOf = (root) => {
     if (!affectedSel || !root) return null;
     let set = [];
@@ -409,7 +453,7 @@ print(
     const ar = a.getBoundingClientRect();
     const ac = getComputedStyle(a);
     return { width: ar.width, height: ar.height, transform: ac.transform,
-             animationName: ac.animationName, animationProps: animProps(a),
+             animationName: ac.animationName, animationProps: animProps(a), animationPropsByName: animPropsByName(a),
              opacity: parseFloat(ac.opacity) };
   };
   // batch-11 ITEM 3: same scroll-into-view + below-fold resolution as the
@@ -475,7 +519,7 @@ print(
   const c = getComputedStyle(el);
   return JSON.stringify({ width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
                           opacity: parseFloat(c.opacity), transform: c.transform,
-                          animationName: c.animationName, animationProps: animProps(el), affected: snapAffected(el) });
+                          animationName: c.animationName, animationProps: animProps(el), animationPropsByName: animPropsByName(el), affected: snapAffected(el) });
 })()""" % (selectors, affected)
 )
 PY

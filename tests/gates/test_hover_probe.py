@@ -1054,3 +1054,99 @@ def test_latka67_live_09_verified_lists_transform(tmp_path: Path) -> None:
     verdict = evaluate_entry(entry, s)
     assert verdict["status"] == "verified"
     assert verdict["measuredChannels"] == ["transform"]
+
+
+# Modified by IMSsensory (fork): latka 74 (IMSsensory) tests. Codex XA1: an
+# animation already running before the hover (spin on transform) must not lend
+# the transform channel to a hover-started colour-only animation (pulse-color).
+# Shapes copied from the real forced-hover JS run in agent-browser on file://
+# mutants (proba-XA1-ZC1, 2026-12-03).
+_L74_ENTRY = {"id": "a", "selectors": [".a"], "channels": ["transform"]}
+_L74_IDLE = {"width": 120.0, "height": 30.0, "transform": "matrix(1, 0, 0, 1, 0, 0)",
+             "animationName": "spin", "animationProps": ["transform"],
+             "animationPropsByName": {"spin": ["transform"]}, "opacity": 1.0}
+_L74_SVG = dict(_SVG_IDLE)
+
+
+def _l74_sample(forced_anchor: dict | None = None, affected_before: dict | None = None,
+                affected_forced: dict | None = None) -> dict:
+    anchor_before = dict(_L74_IDLE) if forced_anchor is not None else dict(
+        _L74_IDLE, animationName="none", animationProps=[], animationPropsByName={},
+        transform="none")
+    aff_b = dict(affected_before or _L74_SVG)
+    before = dict(anchor_before, affected=aff_b)
+    forced = dict(forced_anchor or anchor_before, affected=dict(affected_forced or aff_b))
+    return {"found": True, "cssHoverProps": [], "before": before,
+            "after": dict(before), "forcedHover": forced}
+
+
+_L74_SPIN_PULSE = {"animationName": "spin, pulse-color", "animationProps": ["color", "transform"],
+                   "animationPropsByName": {"spin": ["transform"], "pulse-color": ["color"]}}
+_L74_SPIN_PULSE_UNION_ONLY = {"animationName": "spin, pulse-color",
+                              "animationProps": ["color", "transform"]}
+_L74_SPIN_WIGGLE = {"animationName": "spin, wiggle", "animationProps": ["transform"],
+                    "animationPropsByName": {"spin": ["transform"], "wiggle": ["transform"]}}
+
+
+@pytest.mark.parametrize("anim", [_L74_SPIN_PULSE, _L74_SPIN_PULSE_UNION_ONLY],
+                         ids=["by-name", "union-only"])
+@pytest.mark.parametrize("where", ["anchor-forced", "affected-forced"])
+def test_latka74_xa1_preexisting_transform_animation_does_not_lend_channel(
+    where: str, anim: dict
+) -> None:
+    if where == "anchor-forced":
+        s = _l74_sample(forced_anchor=dict(_L74_IDLE, **anim))
+    else:
+        spin_svg = dict(_L74_SVG, animationName="spin", animationProps=["transform"],
+                        animationPropsByName={"spin": ["transform"]},
+                        transform="matrix(1, 0, 0, 1, 0, 0)")
+        s = _l74_sample(affected_before=spin_svg, affected_forced=dict(spin_svg, **anim))
+    assert evaluate_entry(_L74_ENTRY, s)["status"] == "fail", (where, anim)
+
+
+@pytest.mark.parametrize("where", ["anchor-forced", "affected-forced"])
+def test_latka74_preexisting_spin_plus_new_transform_animation_verifies(where: str) -> None:
+    if where == "anchor-forced":
+        s = _l74_sample(forced_anchor=dict(_L74_IDLE, **_L74_SPIN_WIGGLE))
+    else:
+        spin_svg = dict(_L74_SVG, animationName="spin", animationProps=["transform"],
+                        animationPropsByName={"spin": ["transform"]},
+                        transform="matrix(1, 0, 0, 1, 0, 0)")
+        s = _l74_sample(affected_before=spin_svg,
+                        affected_forced=dict(spin_svg, **_L74_SPIN_WIGGLE))
+    assert evaluate_entry(_L74_ENTRY, s)["status"] == "verified", where
+
+
+def test_latka74_no_idle_animation_union_still_proves_transform() -> None:
+    s = _l74_sample(affected_forced=dict(_L74_SVG, animationName="wiggle",
+                                         animationProps=["transform"]))
+    assert evaluate_entry(_L74_ENTRY, s)["status"] == "verified"
+
+
+def test_latka74_probe_records_props_per_animation_name() -> None:
+    sh = (Path(__file__).resolve().parents[2]
+          / "skills/visual-debug/scripts/hover-fallback-probe.sh").read_text(encoding="utf-8")
+    assert sh.count("const animPropsByName = (n) =>") == 2
+    assert sh.count("animationPropsByName: animPropsByName(a)") == 2
+    assert sh.count("animationPropsByName: animPropsByName(el)") == 2
+
+
+# Modified by IMSsensory (fork): latka 75 (IMSsensory) tests. Codex ZC1: every
+# verified or static-verified entry lists measuredChannels, the unmounted
+# static-verified branch included (empty: nothing was measured).
+@pytest.mark.parametrize(
+    "channel, css", [("color", "color: red"), ("opacity", "opacity: 0.5")]
+)
+def test_latka75_zc1_unmounted_static_verified_lists_empty_measured_channels(
+    channel: str, css: str
+) -> None:
+    entry = {"id": "u", "selectors": [".u"], "channels": [channel]}
+    verdict = evaluate_entry(entry, {"found": False, "cssHoverProps": [css]})
+    assert verdict["status"] == "static-verified", verdict
+    assert verdict.get("measuredChannels") == [], verdict
+
+
+def test_latka75_unmounted_without_css_still_fails() -> None:
+    entry = {"id": "u", "selectors": [".u"], "channels": ["color"]}
+    verdict = evaluate_entry(entry, {"found": False, "cssHoverProps": []})
+    assert verdict["status"] == "fail"

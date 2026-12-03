@@ -18,6 +18,11 @@ hover step plus a late-change guard (0.25 of step from passage + max_delta),
 written as schemaVersion 3. Every negative above still declines; the latka 71
 tests replay the real series of every recording (tests/fixtures/noise-arc) and
 add late-repaint and half-tempo negatives built on them.
+
+Modified by IMSsensory (fork): latka 76 (IMSsensory). Pins the measured limits:
+a doubled short hover (12 -> 24 frames) is inside the absolute 14-frame
+tolerance and stays provisional, 18 -> 36 declines; the es22 ref regression
+moved one 10fps sample into the late window declines (phase cliff, kept).
 """
 
 from __future__ import annotations
@@ -710,3 +715,51 @@ def test_latka71_constants() -> None:
     assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD="0.25"\n' in script
     # The guard must sit above the widest swept band (0.20 + 0.03).
     assert script.count('"$VIDEO_COMPARE_TARGET_NOISE_ARC_LATE_GUARD" <<\'PY\'') == 1
+
+
+
+# Modified by IMSsensory (fork): latka 76 - measured limits of the latka 71 rule.
+@needs_python_imaging
+@pytest.mark.parametrize(("ramp", "status"), [(12, "provisional"), (18, "declined")])
+def test_latka76_doubled_ramp_declines_only_past_the_absolute_tolerance(
+    tmp_path: Path, ramp: int, status: str
+) -> None:
+    # The finish tolerance is floor(18 * (1 - band)) frames, absolute, as the
+    # author's arc contract: doubling a 12-frame ramp adds 12 frames (inside
+    # 14), doubling an 18-frame ramp adds 18 (outside).
+    ref = _amplitude_curve(first=39, ramp_frames=ramp, step=9.2, residue=0.07, seed=100)
+    impl = _amplitude_curve(first=39, ramp_frames=2 * ramp, step=9.2, residue=0.07, seed=200)
+
+    proc, payload = _run(tmp_path, ref, impl, (39, 151), (39, 221))
+
+    assert payload["status"] == status, proc.stdout + proc.stderr
+    assert payload["finishDeltas"] == [ramp, ramp, ramp]
+    assert payload["finishTolerances"] == [14, 14, 13]
+
+
+@needs_python_imaging
+def test_latka76_es22_ref_regression_one_sample_later_is_declined(tmp_path: Path) -> None:
+    # The phase cliff of the late window, kept on purpose: the real es22 ref
+    # regression (f-063..074, 0.35 of step) moved by one 10fps sample ends at
+    # f-080, inside the window opened at f-077, and the pair declines.
+    ref, _ = _fixture("es22", "ref")
+    shifted = ref.copy()
+    shifted[63:69] = ref[75:81]
+    shifted[69:81] = ref[63:75]
+
+    proc, payload = _run_fixture(tmp_path, "es22", ref=shifted)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    ref_side = _sides(payload)["ref"]
+    assert ref_side["passageFrame"] == 59
+    assert ref_side["lateWindowStart"] == 77
+    assert ref_side["lateChangeEnd"] == 81
+    assert payload["finishDeltas"] == [18, 22, 22]
+
+
+def test_latka76_limits_are_documented_in_the_verdict_comment() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    start = script.index("# Modified by IMSsensory (fork): latka 76")
+    comment = script[start : script.index("target_noise_arc_verdict() {", start)]
+    assert "12 -> 24 stay provisional" in comment
+    assert "Phase cliff" in comment

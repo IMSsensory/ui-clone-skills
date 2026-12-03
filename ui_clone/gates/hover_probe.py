@@ -289,13 +289,38 @@ def _animation_started(before: dict, after: dict) -> bool:
 _TRANSFORM_KEYFRAME_PROPS = frozenset({"transform", "translate", "scale", "rotate"})
 
 
+def _animation_names(snap: dict) -> list[str]:
+    # Modified by IMSsensory (fork): latka 74 (IMSsensory) - Codex XA1.
+    raw = str(snap.get("animationName") or "none").strip().lower()
+    return [n.strip() for n in raw.split(",") if n.strip() and n.strip() != "none"]
+
+
 def _transform_animation_started(before: dict, after: dict) -> bool:
     if not _animation_started(before, after):
         return False
-    props = after.get("animationProps")
-    if not isinstance(props, list):
+    # Modified by IMSsensory (fork): latka 74 (IMSsensory) - Codex XA1: the
+    # union animationProps also holds animations that ran BEFORE the hover (an
+    # idle spin on transform lent the channel to a hover colour pulse). Only
+    # the keyframes of the animations the hover started prove transform.
+    before_names = set(_animation_names(before))
+    if not before_names:
+        props = after.get("animationProps")
+        if not isinstance(props, list):
+            return False
+        return any(str(p).strip().lower() in _TRANSFORM_KEYFRAME_PROPS for p in props)
+    by_name_raw = after.get("animationPropsByName")
+    if not isinstance(by_name_raw, dict):
         return False
-    return any(str(p).strip().lower() in _TRANSFORM_KEYFRAME_PROPS for p in props)
+    by_name = {str(k).strip().lower(): v for k, v in by_name_raw.items()}
+    for name in _animation_names(after):
+        if name in before_names:
+            continue
+        props = by_name.get(name)
+        if isinstance(props, list) and any(
+            str(p).strip().lower() in _TRANSFORM_KEYFRAME_PROPS for p in props
+        ):
+            return True
+    return False
 
 
 def _affected_moved(before: dict, after: dict) -> bool:
@@ -437,6 +462,9 @@ def evaluate_entry(
             return {
                 "id": entry_id,
                 "status": "static-verified",
+                # Modified by IMSsensory (fork): latka 75 (IMSsensory) - Codex
+                # ZC1: an unmounted target measured nothing; the list is empty.
+                "measuredChannels": [],
                 "reason": (
                     "target unmounted at idle; impl stylesheet carries :hover "
                     f"rules covering the declared channels {channels}"
