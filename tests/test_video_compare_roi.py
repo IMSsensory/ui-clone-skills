@@ -5338,3 +5338,275 @@ def test_target_aa_rescue_bounds_cannot_be_widened_by_environment(
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "transition differs from original" in proc.stdout
     assert not (out / "target-aa-filter.json").exists()
+
+
+# Modified by IMSsensory (fork): latka 64 - Codex VA1 (the patch-55 temporal-mean
+# tier must keep time order) and Codex VA4 (the patch-59 guard must classify at
+# the capture-phase block's own window).
+
+
+def _latka64_bash_function(script: str, name: str) -> str:
+    start = script.index(f"\n{name}() {{\n") + 1
+    depth = 0
+    for index in range(start, len(script)):
+        if script[index] == "{":
+            depth += 1
+        elif script[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return script[start : index + 1] + "\n"
+    raise AssertionError(f"function {name} did not terminate")
+
+
+def _latka64_mean_delta_program(script: str) -> str:
+    marker = "> \"$TARGET_MEAN_STATS\" <<'PY'\n"
+    start = script.index(marker) + len(marker)
+    return script[start : script.index("\nPY\n", start)] + "\n"
+
+
+def _latka64_hover(rows: int, ramp: int, seed: int) -> Any:
+    """Material-delta frames: a glyph-like hover paint ramping in over `ramp`
+    rows, plus sparse per-frame residue strong enough that every single frame
+    pair scores below 0.90 (the es15/es20 shape)."""
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(seed)
+    pattern = np.zeros((40, 136))
+    for column in range(6, 130, 9):
+        pattern[12:29, column : column + 3] = 28.0
+    pattern[30:32, 6:130] = 28.0
+    frames = []
+    for row in range(1, rows + 1):
+        residue = np.where(
+            rng.random(pattern.shape) < 0.15, rng.integers(1, 13, pattern.shape), 0
+        )
+        frame = min(1.0, row / ramp) * pattern + residue
+        frames.append(np.clip(np.rint(frame), 0, 255).astype(np.uint8))
+    return np.stack(frames)
+
+
+def _latka64_tier(tmp_path: Path, ref: Any, impl: Any) -> dict[str, Any]:
+    if shutil.which("ffmpeg") is None or shutil.which("python3") is None:
+        pytest.skip("ffmpeg and python3 required")
+    image = pytest.importorskip("PIL.Image")
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sides: dict[str, Path] = {}
+    for name, frames in (("ref", ref), ("impl", impl)):
+        directory = tmp_path / f"{name}-delta-material-frames"
+        directory.mkdir()
+        for index, frame in enumerate(frames, start=1):
+            image.fromarray(frame).save(directory / ("f-%06d.png" % index))
+        sides[name] = directory
+    ref_mean = tmp_path / "ref-delta-mean.png"
+    impl_mean = tmp_path / "impl-delta-mean.png"
+    windows_dir = tmp_path / "target-mean-delta-windows"
+    proc = subprocess.run(
+        [
+            "python3",
+            "-",
+            str(sides["ref"]),
+            "0",
+            str(sides["impl"]),
+            "0",
+            str(len(ref)),
+            str(ref_mean),
+            str(impl_mean),
+            "30",
+            str(windows_dir),
+        ],
+        input=_latka64_mean_delta_program(script),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    harness = tmp_path / "windows.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        + _latka64_bash_function(script, "target_mean_delta_window_min_ssim")
+        + 'target_mean_delta_window_min_ssim "$1"\n'
+        + "ffmpeg -i \"$2\" -i \"$3\" -lavfi ssim -f null - 2>&1"
+        + " | grep -oE 'All:[0-9.]+' | cut -d: -f2\n",
+        encoding="utf-8",
+    )
+    out = subprocess.run(
+        ["bash", str(harness), str(windows_dir / "windows.tsv"), str(ref_mean), str(impl_mean)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    lines = out.stdout.strip().splitlines()
+    count, window_min = lines[0].split("\t")
+    return {
+        "stats": proc.stdout.strip(),
+        "windows": int(count),
+        "window_min": float(window_min),
+        "full": float(lines[1]),
+    }
+
+
+def test_latka64_mean_delta_tier_passes_aligned_residue_hover(tmp_path: Path) -> None:
+    result = _latka64_tier(tmp_path, _latka64_hover(120, 72, 1), _latka64_hover(120, 72, 2))
+    assert result["windows"] == 4
+    assert result["full"] >= 0.90
+    assert result["window_min"] >= 0.90
+
+
+def test_latka64_mean_delta_tier_rejects_reversed_implementation(tmp_path: Path) -> None:
+    ref = _latka64_hover(120, 72, 1)
+    impl = _latka64_hover(120, 72, 2)
+    aligned = _latka64_tier(tmp_path / "aligned", ref, impl)
+    reversed_ = _latka64_tier(tmp_path / "reversed", ref, impl[::-1])
+    # The whole-series mean cannot see the permutation (the VA1 bypass) ...
+    assert reversed_["stats"] == aligned["stats"]
+    assert reversed_["full"] == aligned["full"] >= 0.90
+    # ... the temporal windows do.
+    assert reversed_["window_min"] < 0.90 <= aligned["window_min"]
+
+
+def test_latka64_mean_delta_tier_rejects_shuffled_implementation(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    ref = _latka64_hover(120, 72, 1)
+    impl = _latka64_hover(120, 72, 2)
+    shuffled = _latka64_tier(tmp_path, ref, impl[np.random.default_rng(64).permutation(120)])
+    assert shuffled["full"] >= 0.90
+    assert shuffled["window_min"] < 0.90
+
+
+def test_latka64_mean_delta_tier_rejects_codex_30_row_swap(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    left = np.zeros((40, 136), dtype=np.uint8)
+    left[:, :68] = 4
+    right = np.zeros((40, 136), dtype=np.uint8)
+    right[:, 68:] = 4
+    ref = np.stack([left] * 15 + [right] * 15)
+    impl = np.stack([right] * 15 + [left] * 15)
+    result = _latka64_tier(tmp_path, ref, impl)
+    assert result["windows"] == 2
+    assert result["full"] >= 0.90
+    assert result["window_min"] < 0.90
+
+
+def test_latka64_mean_delta_pass_requires_every_window_at_unchanged_threshold() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    full = script.index('-v ssim="$TARGET_MEAN_SSIM" -v threshold="$SSIM_THRESHOLD"')
+    count = script.index('[ "$TARGET_MEAN_WINDOWS" -ge 2 ]', full)
+    window = script.index(
+        '-v ssim="$TARGET_MEAN_WINDOW_MIN_SSIM" -v threshold="$SSIM_THRESHOLD"', count
+    )
+    assert window < script.index('TARGET_RAW_FAIL="$PIXEL_FAIL"', window)
+    assert '\nVIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES="30"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK="2.0"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"\n' in script
+
+
+def _latka64_guard(
+    tmp_path: Path,
+    *,
+    ref_duration: int,
+    impl_duration: int,
+    rows: int,
+    failures: list[tuple[int, int]],
+    base: str = "0.3",
+) -> list[tuple[int, bool, float, bool]]:
+    """Run the real patch-59 guard snippet; per (first, last) failure range return
+    (last, guard confined, window, author helper issues a receipt at that window)."""
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    start = script.index("        TARGET_MEAN_ONSET_CONFINED=0\n")
+    end = script.index("\n        fi\n", start) + len("\n        fi\n")
+    helper = ROOT / "scripts" / "verify" / "lib" / "selector_capture_retry.py"
+    harness = tmp_path / "guard.sh"
+    harness.write_text(
+        "set -euo pipefail\n"
+        + _latka64_bash_function(script, "capture_retry_window_seconds")
+        + f'CAPTURE_RETRY_HELPER="{helper}"\n'
+        + "SSIM_THRESHOLD=0.90\nFPS=60\nTARGET_ROI_SELECTOR=a\n"
+        + f"REF_FC=1\nREF_LC_RAW={1 + ref_duration}\n"
+        + f"IMPL_FC=1\nIMPL_LC_RAW={1 + impl_duration}\n"
+        + 'VIDEO_COMPARE_ARC_DELTA=18\nVIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS="$1"\n'
+        + 'TARGET_RAW_SERIES="$2"\nPIXEL_FAIL="$3"\n'
+        + script[start:end]
+        + 'printf "%s %s\\n" "$TARGET_MEAN_ONSET_CONFINED" "${CAPTURE_RETRY_WINDOW_SECONDS:-0}"\n',
+        encoding="utf-8",
+    )
+    results = []
+    for first, last in failures:
+        values = [0.80 if first <= row <= last else 0.99 for row in range(1, rows + 1)]
+        series = tmp_path / f"series-{first}-{last}.txt"
+        series.write_text("".join(f"{value}\n" for value in values), encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", str(harness), base, str(series), str(last - first + 1)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        confined, window = proc.stdout.split()[-2:]
+        receipt = build_retry_receipt(
+            values, threshold=0.90, fps=60, early_window_seconds=float(window), selector="a"
+        )
+        results.append((last, confined == "1", float(window), receipt is not None))
+    return results
+
+
+def test_latka64_guard_uses_capture_phase_window_for_incompatible_arcs(tmp_path: Path) -> None:
+    # Codex VA4: arcs 24/32 frames differ by 8 > ceil(60 * 0.1) = 6, so the
+    # capture-phase block keeps its 0.3s floor (18 rows at 60fps).
+    results = _latka64_guard(
+        tmp_path,
+        ref_duration=24,
+        impl_duration=32,
+        rows=60,
+        failures=[(1, last) for last in range(1, 31)],
+    )
+    assert {window for _, _, window, _ in results} == {0.3}
+    for last, confined, _, receipt in results:
+        assert confined == receipt, last
+        assert confined == (last <= 18), last
+
+
+def test_latka64_guard_follows_extended_window_for_compatible_arcs(tmp_path: Path) -> None:
+    results = _latka64_guard(
+        tmp_path,
+        ref_duration=24,
+        impl_duration=24,
+        rows=60,
+        failures=[(1, last) for last in (18, 24, 25, 27, 30)],
+    )
+    # 25 arc frames / 60fps = 0.416667s; the helper rounds that up to 26 rows.
+    assert {round(window, 6) for _, _, window, _ in results} == {round(25 / 60, 6)}
+    for last, confined, _, receipt in results:
+        assert confined == receipt, last
+        assert confined == (last <= 25), last
+
+
+def test_latka64_guard_keeps_patch59_author_capture_phase_case(tmp_path: Path) -> None:
+    # The author's 10fps case: arcs 6 vs 18 frames, failures in rows 13..18 of 42.
+    results = _latka64_guard(
+        tmp_path, ref_duration=5, impl_duration=17, rows=42, failures=[(13, 18)]
+    )
+    assert results == [(18, True, 0.3, True)]
+
+
+def test_latka64_guard_respects_lowered_capture_window(tmp_path: Path) -> None:
+    results = _latka64_guard(
+        tmp_path,
+        ref_duration=5,
+        impl_duration=17,
+        rows=60,
+        failures=[(1, 6), (1, 12)],
+        base="0.1",
+    )
+    assert results == [(6, True, 0.1, True), (12, False, 0.1, False)]
+
+
+def test_latka64_capture_block_and_guard_share_one_window() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    assert script.count('CAPTURE_RETRY_WINDOW_SECONDS="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS"') == 1
+    assert '"0.5" /dev/null' not in script
+    guard = script.index("        TARGET_MEAN_ONSET_CONFINED=0\n")
+    assert script.index("&& capture_retry_window_seconds \\\n", guard) < script.index(
+        '"$CAPTURE_RETRY_WINDOW_SECONDS" /dev/null', guard
+    )
+    assert '\n    capture_retry_window_seconds\n    python3 "$CAPTURE_RETRY_HELPER" \\\n' in script

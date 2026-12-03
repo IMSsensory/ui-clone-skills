@@ -101,6 +101,26 @@ print(
   // measured where it happens; animationName catches a hover-started
   // @keyframes transform that the computed transform alone may not show.
   const affectedSel = %s;
+  // Modified by IMSsensory (fork): latka 66 (IMSsensory) - Codex XA3: the
+  // properties the element's running CSS animations animate (keyframes), so
+  // a hover-started animation proves transform only when it animates it.
+  const animProps = (n) => {
+    try {
+      if (!n || typeof n.getAnimations !== "function") return null;
+      const seen = new Set();
+      for (const an of n.getAnimations()) {
+        if (typeof an.animationName !== "string") continue;
+        const eff = an.effect;
+        const kfs = eff && typeof eff.getKeyframes === "function" ? eff.getKeyframes() : [];
+        for (const kf of kfs) {
+          for (const p of Object.keys(kf)) {
+            if (p !== "offset" && p !== "computedOffset" && p !== "easing" && p !== "composite") seen.add(p);
+          }
+        }
+      }
+      return Array.from(seen).sort();
+    } catch (e) { return null; }
+  };
   const affectedOf = (root) => {
     if (!affectedSel || !root) return null;
     let set = [];
@@ -113,7 +133,8 @@ print(
     const ar = a.getBoundingClientRect();
     const ac = getComputedStyle(a);
     return { width: ar.width, height: ar.height, transform: ac.transform,
-             animationName: ac.animationName, opacity: parseFloat(ac.opacity) };
+             animationName: ac.animationName, animationProps: animProps(a),
+             opacity: parseFloat(ac.opacity) };
   };
   const wait = ms => new Promise(r => setTimeout(r, ms));
   // batch-11 ITEM 3: scroll-revealed hover targets (framer whileHover handlers on
@@ -258,7 +279,7 @@ print(
     const c = getComputedStyle(el);
     return { width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
              opacity: parseFloat(c.opacity), transform: c.transform,
-             animationName: c.animationName, affected: snapAffected(el) };
+             animationName: c.animationName, animationProps: animProps(el), affected: snapAffected(el) };
   };
   const before = snap();
   const targets = [el];
@@ -356,6 +377,26 @@ print(
   // measured where it happens; animationName catches a hover-started
   // @keyframes transform that the computed transform alone may not show.
   const affectedSel = %s;
+  // Modified by IMSsensory (fork): latka 66 (IMSsensory) - Codex XA3: the
+  // properties the element's running CSS animations animate (keyframes), so
+  // a hover-started animation proves transform only when it animates it.
+  const animProps = (n) => {
+    try {
+      if (!n || typeof n.getAnimations !== "function") return null;
+      const seen = new Set();
+      for (const an of n.getAnimations()) {
+        if (typeof an.animationName !== "string") continue;
+        const eff = an.effect;
+        const kfs = eff && typeof eff.getKeyframes === "function" ? eff.getKeyframes() : [];
+        for (const kf of kfs) {
+          for (const p of Object.keys(kf)) {
+            if (p !== "offset" && p !== "computedOffset" && p !== "easing" && p !== "composite") seen.add(p);
+          }
+        }
+      }
+      return Array.from(seen).sort();
+    } catch (e) { return null; }
+  };
   const affectedOf = (root) => {
     if (!affectedSel || !root) return null;
     let set = [];
@@ -368,7 +409,8 @@ print(
     const ar = a.getBoundingClientRect();
     const ac = getComputedStyle(a);
     return { width: ar.width, height: ar.height, transform: ac.transform,
-             animationName: ac.animationName, opacity: parseFloat(ac.opacity) };
+             animationName: ac.animationName, animationProps: animProps(a),
+             opacity: parseFloat(ac.opacity) };
   };
   // batch-11 ITEM 3: same scroll-into-view + below-fold resolution as the
   // synthetic probe so the forced (CDP) hover end-state can also be measured for
@@ -433,7 +475,7 @@ print(
   const c = getComputedStyle(el);
   return JSON.stringify({ width: r.width, height: r.height, bg: c.backgroundColor, color: c.color,
                           opacity: parseFloat(c.opacity), transform: c.transform,
-                          animationName: c.animationName, affected: snapAffected(el) });
+                          animationName: c.animationName, animationProps: animProps(el), affected: snapAffected(el) });
 })()""" % (selectors, affected)
 )
 PY

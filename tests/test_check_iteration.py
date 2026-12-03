@@ -578,3 +578,67 @@ def test_section_multi_viewport_does_not_use_first_pass_only(
         rc=0,
     )
     assert receipt["category"] == "implementation"
+
+
+
+# Modified by IMSsensory (fork): latka 68 (IMSsensory) tests. A change in any
+# dispatcher file moves the retry fingerprint; an unchanged dispatcher still
+# pauses after two identical failures.
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "scripts/verify/run-required-checks.sh",
+        "scripts/verify/run_required_helpers.py",
+        "scripts/verify/build_required_dispatch.py",
+        "ui_clone/check_iteration.py",
+    ],
+)
+def test_latka68_dispatcher_change_moves_the_retry_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rel: str
+) -> None:
+    import json
+
+    from ui_clone import check_iteration
+
+    fake_root = tmp_path / "plugin"
+    for name in check_iteration._DISPATCHER_REVISION_FILES:
+        (fake_root / name).parent.mkdir(parents=True, exist_ok=True)
+        (fake_root / name).write_text("# v1\n", encoding="utf-8")
+    monkeypatch.setattr(check_iteration, "_DISPATCHER_ROOT", fake_root)
+    monkeypatch.setattr(check_iteration, "compute_check_input_hash", lambda *a: "stable-inputs")
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    script = tmp_path / "compare.sh"
+    script.write_text("#!/bin/bash\n")
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps({"status": "fail"}))
+
+    def _record() -> dict[str, object]:
+        check_iteration.main(
+            [
+                "record", str(ref), "x", str(tmp_path), str(script),
+                "https://ref.example", "http://localhost", str(artifact), "1", "1",
+            ]
+        )
+        result: dict[str, object] = json.loads(check_iteration._receipt(ref, "x").read_text())
+        return result
+
+    assert _record()["attempts"] == 1
+    second = _record()
+    assert second["attempts"] == 2
+    assert check_iteration.should_pause(ref, "x", str(second["inputHash"]))
+    (fake_root / rel).write_text("# v2, dispatcher fix\n", encoding="utf-8")
+    third = _record()
+    assert third["attempts"] == 1, f"a change in {rel} must reset the pause"
+    assert third["inputHash"] != second["inputHash"]
+
+
+def test_latka68_missing_dispatcher_file_is_stable_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ui_clone import check_iteration
+
+    monkeypatch.setattr(check_iteration, "_DISPATCHER_ROOT", tmp_path / "absent")
+    first = check_iteration._dispatcher_revision()
+    assert first == check_iteration._dispatcher_revision()
+    assert len(first) == 64

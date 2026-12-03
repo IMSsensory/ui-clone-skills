@@ -576,3 +576,33 @@ def test_load_valid_section_capture_policy(tmp_path: Path) -> None:
         '{"schemaVersion":1,"staticOnly":true,"environment":{"EXCLUDE_DYNAMIC":"1"}}'
     )
     assert load_section_capture_policy(tmp_path) == {"EXCLUDE_DYNAMIC": "1"}
+
+
+
+# Modified by IMSsensory (fork): latka 67 (IMSsensory) tests. Codex ZC3: the
+# inventory reads hover-fallback.json, so it is a freshness input.
+def test_latka67_capture_artifact_inventory_hash_tracks_hover_fallback(
+    tmp_path: Path,
+) -> None:
+    impl = tmp_path / "impl"
+    ref = tmp_path / "ref"
+    (ref / "clip" / "ref").mkdir(parents=True)
+    _impl_tree(impl)
+    (ref / "regions.json").write_text('{"regions":[]}\n', encoding="utf-8")
+    (ref / "section-map.json").write_text('{"sections":[]}\n', encoding="utf-8")
+    (ref / "transition-spec.json").write_text('{"transitions":[]}\n', encoding="utf-8")
+    (ref / "clip" / "ref" / "a-idle.png").write_bytes(b"\x89PNGidle")
+
+    absent = _h(impl, ref, "capture-artifact-inventory")
+    fallback = ref / "hover-fallback.json"
+    fallback.write_text('{"runtimeScanned":true,"entries":[]}\n', encoding="utf-8")
+    present = _h(impl, ref, "capture-artifact-inventory")
+    fallback.write_text('{"runtimeScanned":false,"entries":[]}\n', encoding="utf-8")
+    changed = _h(impl, ref, "capture-artifact-inventory")
+    fallback.unlink()
+    removed = _h(impl, ref, "capture-artifact-inventory")
+
+    assert absent
+    assert present != absent
+    assert changed != present
+    assert removed == absent

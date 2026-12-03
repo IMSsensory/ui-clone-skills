@@ -343,6 +343,8 @@ unset _IMPL_BINDING_ERR
 
 GREEN="\033[0;32m"; RED="\033[0;31m"; YELLOW="\033[1;33m"; NC="\033[0m"
 TOTAL=0; PASS=0; FAIL=0; WARN=0; SKIP=0; STALE=0
+# Modified by IMSsensory (fork): latka 69 (IMSsensory) - cache visibility.
+EXECUTED_ROWS=0; CACHED_ROWS=0; SKIPDEP_ROWS=0; NOPROG_ROWS=0
 
 # Build the list of (id, script, produces, args-mode) tuples from the plan.
 # args-mode is determined by the script basename — kept small and
@@ -421,6 +423,8 @@ while IFS=$'\t' read -r kind cid script_path args produces severity deps <&3; do
     if [ -n "$failing_dep" ]; then
       echo -e "${YELLOW}~${NC} $cid: SKIPPED_DEP (depends on failed: $failing_dep)"
       SKIP=$((SKIP + 1))
+      # Modified by IMSsensory (fork): latka 69 (IMSsensory) - cache visibility.
+      SKIPDEP_ROWS=$((SKIPDEP_ROWS + 1))
       mark_failed "$cid"
       FAIL=$((FAIL + 1))
       continue
@@ -475,11 +479,14 @@ except Exception:
         _runtime_text_clear_cache
         stale_seen=1
       fi
+      # Modified by IMSsensory (fork): latka 69 (IMSsensory) - cache visibility.
+      _cache_reason=""
       if [ "$stale_seen" = "0" ]; then
         cur_ih=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_inputs hash "$IMPL_ROOT" "$REF_DIR" "$cid" 2>/dev/null || echo "UNREGISTERED")
         ihfile=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_inputs sidecar "$REF_DIR" "$cid" 2>/dev/null || echo "")
         if [ "$cur_ih" = "EMPTY" ]; then
           : # registered input-independent check — never stale
+          _cache_reason="input-independent"  # latka 69 (IMSsensory)
         elif [ "$cur_ih" = "UNAVAILABLE" ]; then
           # Every declared side must be present, matched, and readable. Do not
           # let a ref-only partial hash certify a deleted/empty impl input.
@@ -487,6 +494,7 @@ except Exception:
         elif [ "$cur_ih" = "UNREGISTERED" ]; then
           # Unregistered (registry-completeness test prevents this for known
           # checks): conservative legacy newest-file sweep over the 8 impl roots.
+          _cache_reason="legacy-sweep"  # latka 69 (IMSsensory)
           if [ -n "$IMPL_ROOT" ]; then
             for sub in src app pages components public lib hooks contexts; do
               d="$IMPL_ROOT/$sub"
@@ -498,6 +506,7 @@ except Exception:
             done
           fi
         elif [ -n "$ihfile" ] && [ -f "$ihfile" ]; then
+          _cache_reason="inputhash"  # latka 69 (IMSsensory)
           if [ "$(cat "$ihfile" 2>/dev/null)" != "$cur_ih" ]; then
             stale_seen=1
           fi
@@ -516,6 +525,7 @@ except Exception:
           # sidecar is seeded ONLY after a real dispatch proves a fresh write.
           nin=$(PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_inputs mtime "$IMPL_ROOT" "$REF_DIR" "$cid" 2>/dev/null || echo "UNREGISTERED")
           art_m=$(_mtime "$art")
+          _cache_reason="mtime"  # latka 69 (IMSsensory)
           # fork patch 57: compare only two numbers; anything else is not fresh
           # migration evidence and the row is re-dispatched (fail-closed).
           if [[ "$nin" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$art_m" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -539,6 +549,15 @@ except Exception:
         else
           WARN=$((WARN + 1))
         fi
+        # Modified by IMSsensory (fork): latka 69 (IMSsensory) - cache visibility.
+        CACHED_ROWS=$((CACHED_ROWS + 1))
+        _cache_m=$(_mtime "$art")
+        if [[ "$_cache_m" =~ ^[0-9]+$ ]] && [ "$_cache_m" -gt 0 ]; then
+          _cache_age="$(( $(date +%s) - _cache_m ))s"
+        else
+          _cache_age="unknown"
+        fi
+        echo "  ↷ $cid: cached (${_cache_reason:-unknown}, status=$cur_status, artifact age $_cache_age)"
         continue
       fi
     fi
@@ -555,6 +574,7 @@ except Exception:
   if [ "$_retry_guard" -eq 3 ]; then
     echo "  → $cid: NO_PROGRESS — two identical failures with unchanged inputs; inspect iteration-retries/*.json and diagnose before retrying." >&2
     FAIL=$((FAIL + 1))
+    NOPROG_ROWS=$((NOPROG_ROWS + 1))  # latka 69 (IMSsensory)
     mark_failed "$cid"
     continue
   elif [ "$_retry_guard" -ne 0 ]; then
@@ -587,6 +607,7 @@ except Exception:
     positional="${env_spec##* -- }"
   fi
   echo -e "▶ $cid"
+  EXECUTED_ROWS=$((EXECUTED_ROWS + 1))  # latka 69 (IMSsensory)
   # Modified by IMSsensory (fork): per-row wall-clock for sweep profiling.
   _row_started_at=$(date +%s.%N)
   # Per-row timeout override (Task B / review F3): a multi-pass row (e.g. the
@@ -801,7 +822,11 @@ except Exception:
   # Modified by IMSsensory (fork): latka 62 (IMSsensory) - a dispatcher PASS
   # (rc=0, fresh verdict-less artifact) is not a retry attempt.
   if [ "$rc" -eq 0 ] && [ "$_artifact_fresh" = "1" ]; then
-    _retry_receipt_verdictless_pass_reset "$cid" "$art" >/dev/null 2>&1 || true
+    # Modified by IMSsensory (fork): latka 68 (IMSsensory) - a receipt removed
+    # here leaves a trace in the dispatcher log (was silent).
+    if _retry_receipt_verdictless_pass_reset "$cid" "$art" >/dev/null 2>&1; then
+      echo "  ↺ $cid: retry record cleared (verdictless pass)" >&2
+    fi
   fi
   # Seed/update the per-check input-hash sidecar (B1) only when the artifact was
   # freshly written this run and is reusable evidence: pass, cacheable advisory,
@@ -864,6 +889,8 @@ echo "  warn:       $WARN (advisory non-zero or non-pass artifact; not a hard di
 echo "  fail:       $FAIL"
 echo "  skipped:    $SKIP (unknown signature or missing script — wire into SIGNATURES table)"
 echo "  stale:      $STALE (re-dispatched because impl source moved)"
+# Modified by IMSsensory (fork): latka 69 (IMSsensory) - cache visibility.
+echo "  rows:       executed $EXECUTED_ROWS / cached $CACHED_ROWS / skipped-dep $SKIPDEP_ROWS / no-progress $NOPROG_ROWS (of dispatched $TOTAL)"
 echo
 if [ "$SETUP_FAILURE" = "1" ]; then
   PYTHONPATH="$REPO_ROOT" "$PYTHON_BIN" -m ui_clone.check_iteration setup-fail "$REF_DIR" \

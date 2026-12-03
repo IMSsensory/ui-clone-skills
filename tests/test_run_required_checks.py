@@ -3522,3 +3522,89 @@ def test_latka62_guard_resets_only_an_exact_rc0_verdictless_receipt(
         assert "font-parity: NO_PROGRESS" in output, output
         assert _latka62_runs(ref) == 1
         assert json.loads(receipt_path.read_text())["attempts"] == 2
+
+
+
+# Modified by IMSsensory (fork): latka 68 (IMSsensory) tests. The post-record
+# verdict-less reset leaves a log line; a status-bearing failure does not.
+def test_latka68_post_record_reset_leaves_a_log_line(tmp_path: Path) -> None:
+    root, ref = _latka62_setup(tmp_path, "font-parity", "font-parity.json", "dict")
+    proc = _latka62_run(root, ref)
+    output = proc.stdout + proc.stderr
+    assert "↺ font-parity: retry record cleared (verdictless pass)" in output, output
+    assert not _latka62_receipt(ref, "font-parity").exists()
+
+
+def test_latka68_status_bearing_failure_leaves_no_clear_line(tmp_path: Path) -> None:
+    root, ref = _latka62_setup(tmp_path, "font-parity", "font-parity.json", "status-fail-rc1")
+    proc = _latka62_run(root, ref)
+    output = proc.stdout + proc.stderr
+    assert "↺" not in output, output
+    assert _latka62_receipt(ref, "font-parity").exists()
+
+
+
+# Modified by IMSsensory (fork): latka 69 (IMSsensory) tests. Every row reused
+# from the freshness cache is named with its reason; the summary counts
+# executed / cached / skipped-dep / no-progress rows; latka 54 timing lines stay.
+_LATKA69_PASS_PRODUCER = """#!/usr/bin/env bash
+set -eu
+ref="$1"
+echo run >> "$ref/producer-runs"
+target="$ref/$(cat "$ref/producer-target")"
+mkdir -p "$(dirname "$target")"
+printf '%s\\n' '{"status":"pass"}' > "$target"
+exit 0
+"""
+
+
+def _latka69_setup(tmp_path: Path, cid: str) -> tuple[Path, Path]:
+    root, ref = _latka62_setup(tmp_path, cid, cid + ".json", "dict")
+    (tmp_path / "latka62-producer.sh").write_text(_LATKA69_PASS_PRODUCER, encoding="utf-8")
+    (tmp_path / "impl" / "public").mkdir()
+    (tmp_path / "impl" / "public" / "robots.txt").write_text("x\n", encoding="utf-8")
+    return root, ref
+
+
+def test_latka69_cached_rows_are_named_with_reason(tmp_path: Path) -> None:
+    root, ref = _latka69_setup(tmp_path, "font-parity")
+    first = _latka62_run(root, ref)
+    assert "▶ font-parity" in first.stdout, first.stdout + first.stderr
+    assert "⏱ font-parity:" in first.stdout
+    assert "↷" not in first.stdout
+    assert "rows:       executed 1 / cached 0 / skipped-dep 0 / no-progress 0" in first.stdout
+
+    second = _latka62_run(root, ref)
+    assert "▶ font-parity" not in second.stdout
+    assert "↷ font-parity: cached (inputhash, status=pass, artifact age " in second.stdout, (
+        second.stdout + second.stderr
+    )
+    assert "rows:       executed 0 / cached 1 / skipped-dep 0 / no-progress 0" in second.stdout
+
+    for sidecar in ref.glob(".checkhash__*.inputhash"):
+        sidecar.unlink()
+    third = _latka62_run(root, ref)
+    assert "↷ font-parity: cached (mtime, status=pass, artifact age " in third.stdout, (
+        third.stdout + third.stderr
+    )
+    assert _latka62_runs(ref) == 1
+
+
+def test_latka69_unregistered_row_cached_by_legacy_sweep(tmp_path: Path) -> None:
+    root, ref = _latka69_setup(tmp_path, "latka69-unregistered")
+    _latka62_run(root, ref)
+    second = _latka62_run(root, ref)
+    assert "↷ latka69-unregistered: cached (legacy-sweep, status=pass" in second.stdout, (
+        second.stdout + second.stderr
+    )
+    assert _latka62_runs(ref) == 1
+
+
+def test_latka69_summary_counts_no_progress_rows(tmp_path: Path) -> None:
+    root, ref = _latka62_setup(tmp_path, "font-parity", "font-parity.json", "status-fail-rc1")
+    outputs = [_latka62_run(root, ref) for _ in range(3)]
+    assert "rows:       executed 1 / cached 0" in outputs[0].stdout
+    third = outputs[2].stdout
+    assert "rows:       executed 0 / cached 0 / skipped-dep 0 / no-progress 1 (of dispatched 1)" in third, (
+        third + outputs[2].stderr
+    )

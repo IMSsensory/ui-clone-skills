@@ -279,6 +279,25 @@ def _animation_started(before: dict, after: dict) -> bool:
     return a not in ("", "none") and a != b
 
 
+# Modified by IMSsensory (fork): latka 66 (IMSsensory) - Codex XA3: a
+# hover-started animation NAME does not say what its keyframes animate (a
+# colour pulse passed as transform). The probe records animationProps, the
+# keyframe properties of the element's running CSS animations; only a list
+# that names a transform property proves the transform channel. A sample
+# without the list (older probe) is no proof; a computed transform change
+# still is, through the callers.
+_TRANSFORM_KEYFRAME_PROPS = frozenset({"transform", "translate", "scale", "rotate"})
+
+
+def _transform_animation_started(before: dict, after: dict) -> bool:
+    if not _animation_started(before, after):
+        return False
+    props = after.get("animationProps")
+    if not isinstance(props, list):
+        return False
+    return any(str(p).strip().lower() in _TRANSFORM_KEYFRAME_PROPS for p in props)
+
+
 def _affected_moved(before: dict, after: dict) -> bool:
     """fork patch 56: the affected descendant (spec affectedTarget) changed
     transform or started an animation between the two snapshots."""
@@ -288,7 +307,9 @@ def _affected_moved(before: dict, after: dict) -> bool:
         return False
     if str(b.get("transform")) != str(a.get("transform")):
         return True
-    return _animation_started(b, a)
+    # Modified by IMSsensory (fork): latka 66 (IMSsensory) - keyframes must
+    # animate transform (Codex XA3).
+    return _transform_animation_started(b, a)
 
 
 def _delta(channel: str, before: dict, after: dict, size_axes: Any = ()) -> bool:
@@ -316,7 +337,9 @@ def _delta(channel: str, before: dict, after: dict, size_axes: Any = ()) -> bool
             return True
         # fork patch 56: a hover-started animation on the anchor, or any
         # transform/animation change on the affected descendant, is a delta.
-        if _animation_started(before, after) or _affected_moved(before, after):
+        # Modified by IMSsensory (fork): latka 66 (IMSsensory) - an animation
+        # counts only when its keyframes animate transform (Codex XA3).
+        if _transform_animation_started(before, after) or _affected_moved(before, after):
             return True
         # batch-12 ITEM 6: a framer whileHover scale applied to an ANCESTOR
         # (e.g. a motion.button wrapping the probed img) leaves the probed
@@ -506,15 +529,21 @@ def evaluate_entry(
             )
         )
         return {"id": entry_id, "status": "fail", "reason": reason}
+    # Modified by IMSsensory (fork): latka 67 (IMSsensory) - Codex ZC3: name
+    # the channels a measured hover proved, apart from rule-presence coverage.
+    measured_channels = [c for c, s in pairs if s == "verified"]
     if all(s == "verified" for _, s in pairs):
         return {
             "id": entry_id,
             "status": "verified",
+            "measuredChannels": measured_channels,
             "reason": f"measured hover (event or forced) produced the declared delta on {channels}",
         }
     return {
         "id": entry_id,
         "status": "static-verified",
+        # Modified by IMSsensory (fork): latka 67 (IMSsensory) - see above.
+        "measuredChannels": measured_channels,
         "reason": (
             "no event-driven delta (CSS :hover cannot be activated "
             "synthetically) but impl stylesheet rules cover the declared "

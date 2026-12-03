@@ -973,10 +973,14 @@ def _latka63_ref(tmp_path: Path, mutate: str | None = None) -> Path:
         "animation": animation,
         "reference_frames": [_L63_IDLE, _L63_ACTIVE],
     }
+    # Modified by IMSsensory (fork): latka 67 (IMSsensory) - live scan, size
+    # measured under the forced hover (es19: height 18.75px -> 19.75px).
     fallback: dict[str, Any] | None = {
         "schemaVersion": 1,
         "status": "pass",
-        "entries": [{"id": "03-auto-hover-3", "status": "static-verified"}],
+        "runtimeScanned": True,
+        "entries": [{"id": "03-auto-hover-3", "status": "static-verified",
+                     "measuredChannels": ["size"]}],
     }
     if mutate == "pixel-corroborated":
         animation["pixelCorroborated"] = True
@@ -999,6 +1003,19 @@ def _latka63_ref(tmp_path: Path, mutate: str | None = None) -> Path:
         entry["reference_frames"] = [_L63_ACTIVE, _L63_IDLE]
     elif mutate == "click-toggle-trigger":
         region["triggerType"] = "click-toggle"
+    # Modified by IMSsensory (fork): latka 67 (IMSsensory) - Codex ZC3 mutants.
+    elif mutate == "fallback-rule-presence-only":
+        del fallback["entries"][0]["measuredChannels"]
+    elif mutate == "fallback-measured-without-size":
+        fallback["entries"][0]["measuredChannels"] = ["color", "opacity"]
+    elif mutate == "fallback-measured-not-list":
+        fallback["entries"][0]["measuredChannels"] = "size"
+    elif mutate == "fallback-not-runtime-scanned":
+        fallback["runtimeScanned"] = False
+    elif mutate == "fallback-runtime-scanned-absent":
+        del fallback["runtimeScanned"]
+    elif mutate == "fallback-legacy-verified":
+        fallback["entries"][0] = {"id": "03-auto-hover-3", "status": "verified"}
     elif mutate is not None:
         raise AssertionError(mutate)
     (ref / "regions.json").write_text(json.dumps({"hover": [region]}))
@@ -1054,4 +1071,98 @@ def test_latka63_identical_pair_without_full_evidence_still_fails(
         item["reason"] == "required state rasters are identical"
         for item in payload["missingArtifacts"]
     )
+    assert "acceptedIdenticalRasters" not in payload
+
+
+
+# Modified by IMSsensory (fork): latka 67 (IMSsensory) tests. Codex ZC3: the
+# fallback must prove runtime paint of the size change, not rule presence.
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "fallback-rule-presence-only",
+        "fallback-measured-without-size",
+        "fallback-measured-not-list",
+        "fallback-not-runtime-scanned",
+        "fallback-runtime-scanned-absent",
+        "fallback-legacy-verified",
+    ],
+)
+def test_latka67_identical_pair_needs_measured_size_in_live_fallback(
+    tmp_path: Path, mutate: str
+) -> None:
+    ref = _latka63_ref(tmp_path, mutate)
+
+    proc, payload = _run_inventory(ref)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert any(
+        item["reason"] == "required state rasters are identical"
+        for item in payload["missingArtifacts"]
+    )
+    assert "acceptedIdenticalRasters" not in payload
+
+
+def _latka67_probe_fallback(ref: Path, sample: dict[str, Any], monkeypatch: Any) -> dict[str, Any]:
+    """Run the real hover_probe verdict for entry 03 on a given impl sample."""
+    from ui_clone.gates import hover_probe
+
+    # the live transition-spec entry 03 also carries the property string the
+    # probe plan reads (channels size, color, opacity; declared axis height)
+    spec_path = ref / "transition-spec.json"
+    spec = json.loads(spec_path.read_text())
+    spec["transitions"][0]["animation"]["property"] = "::before:opacity, borderColor, height"
+    spec_path.write_text(json.dumps(spec))
+    receipt = ref / ".hover-scan-receipt.json"
+    receipt.write_text("{}")
+    samples = ref.parent / "samples.json"
+    samples.write_text(json.dumps({"03-auto-hover-3": sample}))
+    monkeypatch.setenv("UI_CLONE_HOVER_RUNTIME_SCANNED", "1")
+    monkeypatch.setenv("UI_CLONE_HOVER_SCAN_RECEIPT", str(receipt))
+    monkeypatch.delenv("UI_CLONE_HOVER_MEASURED_FILE", raising=False)
+    hover_probe.main(["verdict", str(ref), str(samples)])
+    return json.loads((ref / "hover-fallback.json").read_text())
+
+
+_L67_BOX = {"width": 199.406, "height": 18.75, "transform": "none", "animationName": "none",
+            "opacity": 1.0, "bg": "rgba(0, 0, 0, 0)", "color": "rgb(0, 0, 0)"}
+_L67_CSS = ["color: var(--black)", "border-bottom-color: var(--base-color)", "opacity: 1"]
+
+
+def test_latka67_live_03_forced_height_growth_is_accepted_end_to_end(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # live entry 03 (.button--text): forced hover height 18.75 -> 19.75 on the impl
+    ref = _latka63_ref(tmp_path, "fallback-missing")
+    sample = {"found": True, "cssHoverProps": list(_L67_CSS), "before": dict(_L67_BOX),
+              "after": dict(_L67_BOX), "forcedHover": dict(_L67_BOX, height=19.75)}
+    fallback = _latka67_probe_fallback(ref, sample, monkeypatch)
+    entry = fallback["entries"][0]
+    assert entry["status"] == "static-verified"
+    assert entry["measuredChannels"] == ["size"]
+
+    proc, payload = _run_inventory(ref)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    accepted = payload["acceptedIdenticalRasters"]
+    assert [a["specId"] for a in accepted] == ["03-auto-hover-3"]
+    assert accepted[0]["hoverFallbackMeasuredChannels"] == ["size"]
+
+
+def test_latka67_zc3_rule_presence_without_runtime_growth_is_rejected_end_to_end(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # Codex ZC3: no forced measurement, a covering size rule -> static-verified
+    # from rule presence; the clone never painted the hover
+    ref = _latka63_ref(tmp_path, "fallback-missing")
+    sample = {"found": True, "cssHoverProps": list(_L67_CSS) + ["height: 19.75px"],
+              "before": dict(_L67_BOX), "after": dict(_L67_BOX)}
+    fallback = _latka67_probe_fallback(ref, sample, monkeypatch)
+    entry = fallback["entries"][0]
+    assert entry["status"] == "static-verified"
+    assert entry["measuredChannels"] == []
+
+    proc, payload = _run_inventory(ref)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "acceptedIdenticalRasters" not in payload

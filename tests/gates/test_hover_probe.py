@@ -784,7 +784,9 @@ def test_hover_started_animation_on_affected_descendant_verifies_transform() -> 
     entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"],
              "affectedTarget": ".footer__items a .fi__text svg"}
     s = _footer_sample()
-    s["forcedHover"] = dict(s["before"], affected=dict(_SVG_IDLE, animationName="bounce"))
+    # Modified by IMSsensory (fork): latka 66 (IMSsensory) - keyframe evidence.
+    s["forcedHover"] = dict(s["before"], affected=dict(_SVG_IDLE, animationName="bounce",
+                                                       animationProps=["transform"]))
     verdict = evaluate_entry(entry, s)
     assert verdict["status"] == "verified", verdict
 
@@ -802,6 +804,8 @@ def test_anchor_animation_started_via_events_verifies_transform() -> None:
     entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
     s = _footer_sample()
     s["after"]["animationName"] = "bounce"
+    # Modified by IMSsensory (fork): latka 66 (IMSsensory) - keyframe evidence.
+    s["after"]["animationProps"] = ["transform"]
     assert evaluate_entry(entry, s)["status"] == "verified"
 
 
@@ -938,3 +942,115 @@ def test_live_09_svg_bounce_passes_through_plan(tmp_path: Path) -> None:
         s["before"], affected=dict(_SVG_IDLE, animationName="bounce",
                                    transform="matrix(1, 0, 0, 1, 1.97428, 0)"))
     assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+# Modified by IMSsensory (fork): latka 66 (IMSsensory) tests. Codex XA3
+# mutants (a hover-started animation that does not animate transform) and the
+# live entry 09 (.footer__items a .fi__text svg, @keyframes bounce translateX,
+# hover transform samples from proba-D 2026-12-02).
+import pytest  # noqa: E402
+
+_L66_ENTRY = {"id": "a", "selectors": [".a"], "channels": ["transform"]}
+_L66_IDLE = {"width": 100.0, "height": 20.0, "transform": "none",
+             "animationName": "none", "opacity": 1.0}
+
+
+def _l66_sample(after: dict | None = None, forced: dict | None = None,
+                affected_after: dict | None = None) -> dict:
+    before = dict(_L66_IDLE, affected=dict(_SVG_IDLE))
+    s = {"found": True, "cssHoverProps": [], "before": before,
+         "after": dict(after or _L66_IDLE)}
+    s["after"].setdefault("affected", dict(affected_after or _SVG_IDLE))
+    if forced is not None:
+        s["forcedHover"] = forced
+    return s
+
+
+_L66_PULSE = {"animationName": "pulse-color"}
+_L66_PULSE_KF = {"animationName": "pulse-color", "animationProps": ["background-color", "color"]}
+
+
+@pytest.mark.parametrize(
+    "where", ["anchor-event", "anchor-forced", "affected-event", "affected-forced"]
+)
+@pytest.mark.parametrize("anim", [_L66_PULSE, _L66_PULSE_KF], ids=["name-only", "colour-keyframes"])
+def test_latka66_xa3_animation_without_transform_keyframes_fails(where: str, anim: dict) -> None:
+    if where == "anchor-event":
+        s = _l66_sample(after=dict(_L66_IDLE, **anim))
+    elif where == "anchor-forced":
+        s = _l66_sample(forced=dict(_L66_IDLE, **anim, affected=dict(_SVG_IDLE)))
+    elif where == "affected-event":
+        s = _l66_sample(affected_after=dict(_SVG_IDLE, **anim))
+    else:
+        s = _l66_sample(forced=dict(_L66_IDLE, affected=dict(_SVG_IDLE, **anim)))
+    assert evaluate_entry(_L66_ENTRY, s)["status"] == "fail", (where, anim)
+
+
+@pytest.mark.parametrize("where", ["anchor-event", "anchor-forced", "affected-forced"])
+def test_latka66_animation_with_transform_keyframes_verifies(where: str) -> None:
+    # keyframes animate transform but the snapshot caught an identity frame
+    anim = {"animationName": "bounce", "animationProps": ["transform"]}
+    if where == "anchor-event":
+        s = _l66_sample(after=dict(_L66_IDLE, **anim))
+    elif where == "anchor-forced":
+        s = _l66_sample(forced=dict(_L66_IDLE, **anim, affected=dict(_SVG_IDLE)))
+    else:
+        s = _l66_sample(forced=dict(_L66_IDLE, affected=dict(_SVG_IDLE, **anim)))
+    assert evaluate_entry(_L66_ENTRY, s)["status"] == "verified", where
+
+
+def test_latka66_already_running_animation_is_not_a_hover_start() -> None:
+    running = dict(_L66_IDLE, animationName="bounce", animationProps=["transform"])
+    s = {"found": True, "cssHoverProps": [], "before": dict(running), "after": dict(running)}
+    assert evaluate_entry(_L66_ENTRY, s)["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    ["matrix(1, 0, 0, 1, 0.988256, 0)", "matrix(1, 0, 0, 1, 0, 0)", "matrix(1, 0, 0, 1, 4.62, 0)"],
+)
+def test_latka66_live_09_bounce_still_verifies_through_plan(tmp_path: Path, transform: str) -> None:
+    entry = _plans(tmp_path, _SPEC_09)["09-auto-hover-11"]
+    s = _footer_sample()
+    s["cssHoverProps"] = ["animation: 2s ease 0s infinite normal none running bounce"]
+    # the older probe without animationProps: the computed transform decides
+    s["forcedHover"] = dict(s["before"], affected=dict(_SVG_IDLE, animationName="bounce",
+                                                       transform=transform))
+    assert evaluate_entry(entry, s)["status"] == "verified"
+    # the new probe adds the keyframe list
+    s["forcedHover"]["affected"]["animationProps"] = ["transform"]
+    assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+
+# Modified by IMSsensory (fork): latka 67 (IMSsensory) tests. Codex ZC3:
+# measuredChannels separates a measured channel from rule-presence coverage.
+def test_latka67_live_03_lists_size_as_measured(tmp_path: Path) -> None:
+    entry = _plans(tmp_path, _SPEC_03)["03-auto-hover-3"]
+    s = _box_sample(w=199.406, h=18.75)
+    s["cssHoverProps"] = ["color: var(--black)", "border-bottom-color: var(--base-color)",
+                          "opacity: 1"]
+    s["forcedHover"] = dict(s["before"], height=19.75)
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "static-verified"
+    assert verdict["measuredChannels"] == ["size"]
+
+
+def test_latka67_rule_presence_only_lists_no_measured_channel(tmp_path: Path) -> None:
+    entry = _plans(tmp_path, _SPEC_03)["03-auto-hover-3"]
+    s = _box_sample(w=199.406, h=18.75)
+    s["cssHoverProps"] = ["color: var(--black)", "border-bottom-color: var(--base-color)",
+                          "opacity: 1", "height: 19.75px"]
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "static-verified"
+    assert verdict["measuredChannels"] == []
+
+
+def test_latka67_live_09_verified_lists_transform(tmp_path: Path) -> None:
+    entry = _plans(tmp_path, _SPEC_09)["09-auto-hover-11"]
+    s = _footer_sample()
+    s["forcedHover"] = dict(s["before"], affected=dict(
+        _SVG_IDLE, animationName="bounce", transform="matrix(1, 0, 0, 1, 0.988256, 0)"))
+    verdict = evaluate_entry(entry, s)
+    assert verdict["status"] == "verified"
+    assert verdict["measuredChannels"] == ["transform"]

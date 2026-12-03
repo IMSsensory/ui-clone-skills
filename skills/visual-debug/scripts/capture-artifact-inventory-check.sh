@@ -314,12 +314,23 @@ def identical_hover_acceptance(
     fallback = _load_json_value(fallback_path)
     if not isinstance(fallback, dict) or not isinstance(fallback.get("entries"), list):
         return None
-    statuses = [
-        item.get("status")
+    # Modified by IMSsensory (fork): latka 67 (IMSsensory) - Codex ZC3: the
+    # only impl-side condition must prove runtime paint. static-verified alone
+    # may rest on :hover rule presence, so the entry must come from a live scan
+    # and list "size" in measuredChannels (the declared growth measured under
+    # a real hover, e.g. forced height 18.75px -> 19.75px).
+    if fallback.get("runtimeScanned") is not True:
+        return None
+    matched = [
+        item
         for item in fallback["entries"]
         if isinstance(item, dict) and item.get("id") == spec_id
     ]
+    statuses = [item.get("status") for item in matched]
     if len(statuses) != 1 or statuses[0] not in HOVER_FALLBACK_ACCEPTED:
+        return None
+    measured_channels = matched[0].get("measuredChannels")
+    if not isinstance(measured_channels, list) or "size" not in measured_channels:
         return None
     size_text = ", ".join(f"{prop} {before[prop]} -> {after[prop]}" for prop in size_changes)
     return {
@@ -331,6 +342,8 @@ def identical_hover_acceptance(
         "sizeChange": {prop: [before[prop], after[prop]] for prop in size_changes},
         "outsideBoxChange": animation.get("outsideBoxChange") or [],
         "hoverFallbackStatus": statuses[0],
+        # Modified by IMSsensory (fork): latka 67 (IMSsensory).
+        "hoverFallbackMeasuredChannels": measured_channels,
         "hoverFallbackSha256": sha256(fallback_path.read_bytes()).hexdigest(),
         "reason": (
             "identical idle/active rasters accepted: the capture crops the idle "
@@ -338,6 +351,8 @@ def identical_hover_acceptance(
             "pixelCorroborated=false with a measured size change (" + size_text
             + ") outside that box; hover-fallback entry " + spec_id + " is "
             + str(statuses[0])
+            # Modified by IMSsensory (fork): latka 67 (IMSsensory).
+            + " with the size channel measured under a real hover (live scan)"
         ),
     }
 

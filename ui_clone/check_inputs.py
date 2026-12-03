@@ -461,6 +461,9 @@ CHECK_INPUTS: dict[str, CheckInputs] = {
             "regions.json",
             "section-map.json",
             "transition-spec.json",
+            # Modified by IMSsensory (fork): latka 67 (IMSsensory) - Codex ZC3:
+            # the identical-hover-pair acceptance (latka 63) reads it.
+            "hover-fallback.json",
         )
         + REF_CAPTURE_FRAME_INVENTORY,
     ),

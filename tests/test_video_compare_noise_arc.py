@@ -453,3 +453,63 @@ def test_latka60_constants() -> None:
     # Thresholds outside the settling estimate are untouched by latka 60.
     assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"\n' in script
     assert '\nVIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"\n' in script
+
+
+# Modified by IMSsensory (fork): latka 65 - the es17 `.utility a` recording
+# (strict marks ref 39-151, impl 39-221) replayed as its measured amplitude
+# series, rounded to 0.001 of a level like the es18 fixtures above.
+ES17_REF = (
+    "0*2 0.22*2 0.295*34 3.868*4 3.845*2 5.216*4 5.241*2 7.206*6 7.205*2 9.475*8 "
+    "9.523*2 9.441*2 9.434*2 9.332*2 8.935*6 9.235*2 9.241*2 9.232*2 9.122*2 "
+    "9.497*4 9.546*2 9.569*2 9.651*2 9.649*2 9.67*2 9.958*2 9.918*2 9.922*2 "
+    "10.239*4 10.237*4 10.257*2 10.248*2 10.278*2 10.244*2 10.232*4 10.161*12 "
+    "10.156*2 10.149*2 10.118*4 10.144*2 9.544*4 9.542*10 9.541*20 9.557*4 "
+    "9.558*2 9.568*8 9.499*2 9.521*4 9.499*4 9.521*4 9.499*2 9.521*2 9.499*2 "
+    "9.521*4 9.499*4 9.521*2 9.499*2 9.521*2 9.499*2 9.521*4 9.524*2 9.499*2 "
+    "9.521*2 9.499*2 9.521*2 9.499*2 9.521*4 9.499*2 25.671*2 8.826*22 8.814*6 "
+    "8.912*4 8.898*2 8.91*2 8.914*2 9.079*2 9.055*2"
+)
+ES17_IMPL = (
+    "0*2 0.261*2 0.27*34 3.585*4 3.583*2 3.704*2 6.199*6 6.771*4 6.762*2 6.775*2 "
+    "8.271*8 8.992*2 8.982*4 8.96*2 9.518*2 9.519*4 9.746*2 9.742*6 10.06*8 "
+    "10.059*2 10.028*2 9.242*2 10.021*2 10.039*2 10.044*6 10.045*2 10.044*2 "
+    "10.015*2 9.974*2 10.172*6 9.42*6 9.441*2 9.418*2 9.437*2 9.432*2 9.494*2 "
+    "9.444*2 9.359*16 9.361*2 9.45*2 9.43*4 9.46*2 9.448*2 9.321*6 9.324*6 "
+    "9.327*4 9.345*8 9.499*22 9.475*8 9.497*6 9.502*6 9.478*2 9.486*2 9.478*2 "
+    "9.486*2 9.478*6 9.486*2 25.748*2 8.694*22 8.706*2 8.708*6 8.751*8 8.725*4"
+)
+
+
+@needs_python_imaging
+def test_latka65_es17_recording_stays_provisional(tmp_path: Path) -> None:
+    proc, payload = _run(
+        tmp_path,
+        _es18_curve(ES17_REF),
+        _es18_curve(ES17_IMPL),
+        (39, 151),
+        (39, 221),
+        writer=_write_exact_frames,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["status"] == "provisional"
+    assert payload["deltas"] == [2, 2, 2]
+    sides = _sides(payload)
+    assert sides["ref"]["noiseArc"] == 20
+    assert sides["impl"]["noiseArc"] == 22
+
+
+@needs_python_imaging
+def test_latka65_side_with_one_change_point_is_declined(tmp_path: Path) -> None:
+    # Modified by IMSsensory (fork): latka 65 - arc_timing_verdict hard-fails a
+    # side whose strict arc is 0 (one change point) against a real arc. The
+    # settling frame never passes the strict last change, so such a side read
+    # noise arc 0 and, against this short ref arc, provisional before latka 65.
+    ref = _amplitude_curve(first=40, ramp_frames=12, step=9.2, residue=0.05, seed=3)
+    impl = _amplitude_curve(first=40, ramp_frames=12, step=9.2, residue=0.05, seed=4)
+
+    proc, payload = _run(tmp_path, ref, impl, (40, 120), (52, 52))
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "strict arc is 0" in proc.stdout
+    assert payload == {}

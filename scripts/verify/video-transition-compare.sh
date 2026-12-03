@@ -161,6 +161,74 @@ if ! awk -v value="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS" '
   VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS="0.3"
 fi
 
+# Modified by IMSsensory (fork): latka 64 - one source for the capture-onset
+# window (Codex VA4). The body below is the author's computation from the
+# selector capture-phase block, moved verbatim (indent only) so the patch-59
+# temporal-mean guard classifies the raw series at the SAME window that block
+# applies. It sets the same globals it set inline: REF_ARC_DURATION,
+# IMPL_ARC_DURATION, ARC_DURATION_DELTA, ARC_EXTENSION_MAX_DELTA,
+# REF_ARC_FRAMES, IMPL_ARC_FRAMES and CAPTURE_RETRY_WINDOW_SECONDS.
+capture_retry_window_seconds() {
+  REF_ARC_DURATION=$((REF_LC_RAW - REF_FC))
+  IMPL_ARC_DURATION=$((IMPL_LC_RAW - IMPL_FC))
+  ARC_DURATION_DELTA=$((REF_ARC_DURATION - IMPL_ARC_DURATION))
+  [ "$ARC_DURATION_DELTA" -ge 0 ] || ARC_DURATION_DELTA=$((-ARC_DURATION_DELTA))
+  ARC_EXTENSION_MAX_DELTA="$(awk -v fps="$FPS" 'BEGIN {
+    value = fps * 0.1
+    whole = int(value)
+    print(value > whole ? whole + 1 : whole)
+  }')"
+  if [ "$ARC_EXTENSION_MAX_DELTA" -gt "$VIDEO_COMPARE_ARC_DELTA" ]; then
+    ARC_EXTENSION_MAX_DELTA="$VIDEO_COMPARE_ARC_DELTA"
+  fi
+  CAPTURE_RETRY_WINDOW_SECONDS="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS"
+  # Only extend when BOTH sides contain a real, duration-compatible arc.
+  # One-side-static and materially different timelines remain hard evidence;
+  # they must not borrow the longer side's duration to widen the noise window.
+  if [ "$REF_ARC_DURATION" -gt 0 ] \
+    && [ "$IMPL_ARC_DURATION" -gt 0 ] \
+    && [ "$ARC_DURATION_DELTA" -le "$ARC_EXTENSION_MAX_DELTA" ]; then
+    REF_ARC_FRAMES=$((REF_ARC_DURATION + 1))
+    IMPL_ARC_FRAMES=$((IMPL_ARC_DURATION + 1))
+    CAPTURE_RETRY_WINDOW_SECONDS="$(awk \
+      -v base="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS" \
+      -v ref_frames="$REF_ARC_FRAMES" \
+      -v impl_frames="$IMPL_ARC_FRAMES" \
+      -v fps="$FPS" '
+      BEGIN {
+        observed = (ref_frames > impl_frames ? ref_frames : impl_frames) / fps
+        if (observed > 0.5) observed = 0.5
+        effective = observed > base ? observed : base
+        printf "%.6f", effective
+      }
+    ')"
+  fi
+}
+
+# Modified by IMSsensory (fork): latka 64 - SSIM of each temporal window of the
+# patch-55 mean-delta tier (Codex VA1), same ffmpeg estimator as every other
+# row of this comparison. $1 is the windows.tsv the tier writes (window, first
+# row, last row, rows, ref carrier, impl carrier). Prints "<windows>\t<min>";
+# a window without an SSIM reading scores 0, so it can only decline the tier.
+target_mean_delta_window_min_ssim() {
+  local tsv="$1" count=0 min="" window first last rows ref_png impl_png ssim
+  if [[ ! -s "$tsv" ]]; then
+    printf '0\t0\n'
+    return 0
+  fi
+  while IFS=$'\t' read -r window first last rows ref_png impl_png; do
+    [[ -n "$ref_png" && -n "$impl_png" ]] || continue
+    ssim=$(ffmpeg -i "$ref_png" -i "$impl_png" -lavfi "ssim" -f null - \
+      < /dev/null 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "0")
+    [[ -n "$ssim" ]] || ssim="0"
+    count=$((count + 1))
+    if [[ -z "$min" ]] || awk -v a="$ssim" -v b="$min" 'BEGIN { exit !(a + 0 < b + 0) }'; then
+      min="$ssim"
+    fi
+  done < "$tsv"
+  printf '%s\t%s\n' "$count" "${min:-0}"
+}
+
 # Cleanup browser sessions on exit (including errors/signals)
 cleanup_browsers() {
   if [ "$TRANSITION_LOCK_HELD" = "1" ]; then
@@ -244,6 +312,8 @@ rm -f \
   "$OUT_DIR/ref-delta-mean.png" \
   "$OUT_DIR/impl-delta-mean.png" \
   "$OUT_DIR/diff-frames/target-mean-delta-stats.tsv" 2>/dev/null || true
+# Modified by IMSsensory (fork): latka 64 - the per-window carriers as well.
+rm -rf "$OUT_DIR/diff-frames/target-mean-delta-windows" 2>/dev/null || true
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -2941,6 +3011,11 @@ PY
 # floor(max_delta * (1 - band)) at BAND - SPREAD, BAND and BAND + SPREAD alike.
 # latka 58's raw 10% settling is still measured and written as raw* fields of
 # target-noise-arc.json (schemaVersion 2), for comparison only.
+# Modified by IMSsensory (fork): latka 65 - a side whose strict arc is 0 (one
+# change point, first == last) declines before any measurement, as the author's
+# arc_timing_verdict hard-fails a side with no detected motion arc. The settling
+# frame never passes the strict last change, so such a side read noise arc 0
+# and could read provisional against a short real ref arc.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"
@@ -3066,6 +3141,10 @@ for name, directory, first, last in sides:
         decline(name + " has no detected motion")
     if first < 2 or last < first or last > total:
         decline(name + " change points outside the delta frames")
+    # Modified by IMSsensory (fork): latka 65 - one change point is the author's
+    # missing-transition case (arc 0 against a real arc); never re-verdict it.
+    if last == first:
+        decline(name + " strict arc is 0 (one change point; missing transition)")
     tail_start = first + (total - first) // 2
     tail = series[tail_start - 1 :]
     if len(tail) < min_tail:
@@ -4019,16 +4098,23 @@ with open(out, "w", encoding="utf-8") as handle:
         # fork patch 59 (IMSsensory): residue is pervasive (es15: 262 of 262 rows
         # below threshold); raw failures confined to the capture-onset window and
         # followed by passing rows are the author's capture-phase signature. The
-        # author's helper classifies the raw series at its 0.5s window cap
-        # (MAX_EARLY_WINDOW_SECONDS); on exit 0 this tier is not attempted and the
-        # capture-phase block below decides (receipt or FAIL). Narrows only.
+        # author's helper classifies the raw series at the window the capture-phase
+        # block below applies; on exit 0 this tier is not attempted and that block
+        # decides (receipt or FAIL). Narrows only.
+        # Modified by IMSsensory (fork): latka 64 - that window comes from
+        # capture_retry_window_seconds, the author's computation shared with the
+        # block. A fixed 0.5s here was wider than the block's 0.3s floor whenever
+        # the arcs were not duration-compatible (Codex VA4: arcs 24/32 frames at
+        # 60fps, failures ending in rows 19-30 skipped this tier and got no receipt).
         TARGET_MEAN_ONSET_CONFINED=0
         if [[ "$PIXEL_FAIL" -gt 0 \
               && -n "${TARGET_RAW_SERIES:-}" \
               && -s "${TARGET_RAW_SERIES:-/dev/null}" \
               && -f "$CAPTURE_RETRY_HELPER" ]] \
+           && capture_retry_window_seconds \
            && python3 "$CAPTURE_RETRY_HELPER" \
-                "$TARGET_RAW_SERIES" "$SSIM_THRESHOLD" "$FPS" "0.5" /dev/null \
+                "$TARGET_RAW_SERIES" "$SSIM_THRESHOLD" "$FPS" \
+                "$CAPTURE_RETRY_WINDOW_SECONDS" /dev/null \
                 "$TARGET_ROI_SELECTOR" >/dev/null 2>&1; then
           TARGET_MEAN_ONSET_CONFINED=1
           echo "  note: temporal-mean delta parity not attempted (fork patch 59): every raw failure sits in the capture-onset window — capture-phase evidence, not residue"
@@ -4042,11 +4128,15 @@ with open(out, "w", encoding="utf-8") as handle:
           TARGET_MEAN_REF_IMAGE="$OUT_DIR/ref-delta-mean.png"
           TARGET_MEAN_IMPL_IMAGE="$OUT_DIR/impl-delta-mean.png"
           TARGET_MEAN_STATS="$OUT_DIR/diff-frames/target-mean-delta-stats.tsv"
+          # Modified by IMSsensory (fork): latka 64 - per-window carriers (Codex VA1).
+          TARGET_MEAN_WINDOWS_DIR="$OUT_DIR/diff-frames/target-mean-delta-windows"
           if python3 - \
               "$TARGET_MATERIAL_REF" "$REF_OFF" \
               "$TARGET_MATERIAL_IMPL" "$IMPL_OFF" \
               "$ALIGNED_COUNT" \
               "$TARGET_MEAN_REF_IMAGE" "$TARGET_MEAN_IMPL_IMAGE" \
+              "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" \
+              "$TARGET_MEAN_WINDOWS_DIR" \
               > "$TARGET_MEAN_STATS" <<'PY'
 import sys
 from pathlib import Path
@@ -4062,31 +4152,50 @@ from PIL import Image
     aligned_count,
     ref_out,
     impl_out,
+    min_frames,
+    windows_dir,
 ) = sys.argv[1:]
 try:
     ref_offset = int(ref_offset)
     impl_offset = int(impl_offset)
     aligned_count = int(aligned_count)
+    min_frames = int(min_frames)
 except ValueError:
     raise SystemExit(1)
-if aligned_count < 1 or ref_offset < 0 or impl_offset < 0:
+if aligned_count < 1 or ref_offset < 0 or impl_offset < 0 or min_frames < 1:
     raise SystemExit(1)
-ref_total = None
-impl_total = None
-rows = 0
+pairs = []
 for k in range(1, aligned_count + 1):
     ref_path = Path(ref_dir) / ("f-%06d.png" % (k + ref_offset))
     impl_path = Path(impl_dir) / ("f-%06d.png" % (k + impl_offset))
     if not ref_path.is_file() or not impl_path.is_file():
         continue
-    ref_frame = np.asarray(Image.open(ref_path).convert("L"), dtype=np.float64)
-    impl_frame = np.asarray(Image.open(impl_path).convert("L"), dtype=np.float64)
-    if ref_frame.shape != impl_frame.shape:
-        raise SystemExit(1)
-    ref_total = ref_frame if ref_total is None else ref_total + ref_frame
-    impl_total = impl_frame if impl_total is None else impl_total + impl_frame
-    rows += 1
-if rows < 1 or ref_total is None or impl_total is None:
+    pairs.append((ref_path, impl_path))
+rows = len(pairs)
+if rows < 1:
+    raise SystemExit(1)
+# Modified by IMSsensory (fork): latka 64 - contiguous temporal windows of about
+# min_frames rows each, never fewer than two (Codex VA1). The whole-series sums
+# accumulate in the same row order as before, so the full mean is unchanged.
+window_count = min(rows, max(2, rows // min_frames))
+bounds = [w * rows // window_count for w in range(window_count + 1)]
+ref_total = None
+impl_total = None
+windows = []
+for w in range(window_count):
+    ref_window = None
+    impl_window = None
+    for ref_path, impl_path in pairs[bounds[w] : bounds[w + 1]]:
+        ref_frame = np.asarray(Image.open(ref_path).convert("L"), dtype=np.float64)
+        impl_frame = np.asarray(Image.open(impl_path).convert("L"), dtype=np.float64)
+        if ref_frame.shape != impl_frame.shape:
+            raise SystemExit(1)
+        ref_total = ref_frame if ref_total is None else ref_total + ref_frame
+        impl_total = impl_frame if impl_total is None else impl_total + impl_frame
+        ref_window = ref_frame if ref_window is None else ref_window + ref_frame
+        impl_window = impl_frame if impl_window is None else impl_window + impl_frame
+    windows.append((ref_window, impl_window, bounds[w + 1] - bounds[w]))
+if ref_total is None or impl_total is None:
     raise SystemExit(1)
 ref_mean = ref_total / rows
 impl_mean = impl_total / rows
@@ -4097,6 +4206,33 @@ impl_mean = impl_total / rows
 for array, out_path in ((ref_mean, ref_out), (impl_mean, impl_out)):
     carrier = np.clip(np.rint(array * 256.0), 0, 65535).astype(np.uint16)
     Image.fromarray(carrier).save(out_path)
+# Modified by IMSsensory (fork): latka 64 - one carrier pair per temporal window,
+# same x256 16-bit carrier, listed in windows.tsv for the bash SSIM loop.
+windows_path = Path(windows_dir)
+windows_path.mkdir(parents=True, exist_ok=True)
+window_lines = []
+for index, (ref_window, impl_window, count) in enumerate(windows, start=1):
+    ref_window_out = windows_path / ("ref-w%02d.png" % index)
+    impl_window_out = windows_path / ("impl-w%02d.png" % index)
+    for array, out_path in (
+        (ref_window / count, ref_window_out),
+        (impl_window / count, impl_window_out),
+    ):
+        carrier = np.clip(np.rint(array * 256.0), 0, 65535).astype(np.uint16)
+        Image.fromarray(carrier).save(out_path)
+    window_lines.append(
+        "\t".join(
+            [
+                str(index),
+                str(bounds[index - 1] + 1),
+                str(bounds[index]),
+                str(count),
+                str(ref_window_out),
+                str(impl_window_out),
+            ]
+        )
+    )
+(windows_path / "windows.tsv").write_text("\n".join(window_lines) + "\n", encoding="utf-8")
 print(
     "\t".join(
         [
@@ -4132,6 +4268,19 @@ PY
               -i "$TARGET_MEAN_IMPL_IMAGE" -lavfi "ssim" -f null - 2>&1 \
               | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "0")
             [[ -z "$TARGET_MEAN_SSIM" ]] && TARGET_MEAN_SSIM="0"
+            # Modified by IMSsensory (fork): latka 64 - temporal order (Codex VA1).
+            # The whole-series mean is blind to WHEN each paint happened: the same
+            # frames reversed or shuffled average to the same image (measured on
+            # es20 `a`, 262 rows: reversed and shuffled impl both give mean-delta
+            # ssim 0.985841 and pass). Each contiguous window of about
+            # ${VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES} rows, at least two
+            # windows, must clear the same unchanged $SSIM_THRESHOLD as well.
+            # Measured on es20: aligned min 0.968787 over 8 windows; reversed
+            # impl 0.837170; shuffled impl 0.797915.
+            TARGET_MEAN_WINDOWS="0"
+            TARGET_MEAN_WINDOW_MIN_SSIM="0"
+            IFS=$'\t' read -r TARGET_MEAN_WINDOWS TARGET_MEAN_WINDOW_MIN_SSIM \
+              <<< "$(target_mean_delta_window_min_ssim "$TARGET_MEAN_WINDOWS_DIR/windows.tsv")"
             if [[ "$TARGET_MEAN_ROWS" =~ ^[0-9]+$ ]] \
                && [ "$TARGET_MEAN_ROWS" -eq "$TARGET_MATERIAL_ROWS" ] \
                && [ "$TARGET_MEAN_ROWS" -ge "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" ] \
@@ -4143,6 +4292,10 @@ PY
                       -v band="$VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO" \
                       'BEGIN { exit !(ratio + 0 >= band + 0) }' \
                && awk -v ssim="$TARGET_MEAN_SSIM" -v threshold="$SSIM_THRESHOLD" \
+                      'BEGIN { exit !(ssim + 0 >= threshold + 0) }' \
+               && [[ "$TARGET_MEAN_WINDOWS" =~ ^[0-9]+$ ]] \
+               && [ "$TARGET_MEAN_WINDOWS" -ge 2 ] \
+               && awk -v ssim="$TARGET_MEAN_WINDOW_MIN_SSIM" -v threshold="$SSIM_THRESHOLD" \
                       'BEGIN { exit !(ssim + 0 >= threshold + 0) }'; then
               TARGET_RAW_FAIL="$PIXEL_FAIL"
               TARGET_RAW_MIN=$(awk 'NR == 1 || $1 + 0 < min { min = $1 } END { print min }' "$TARGET_RAW_SERIES")
@@ -4157,7 +4310,9 @@ PY
                 ARC_VERDICT_FAIL=0
                 echo "  ✓ noise-level arc timing (fork patch 58) confirmed by temporal-mean delta parity"
               fi
-              RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}) | ✅ |\n"
+              RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows) | ✅ |\n"
+              # Modified by IMSsensory (fork): latka 64 - the result line above and
+              # the sidecar below carry the window count and the window min ssim.
               python3 -c '
 import json
 import sys
@@ -4182,6 +4337,8 @@ import sys
     min_rows,
     ref_arc,
     impl_arc,
+    window_count,
+    window_min_ssim,
 ) = sys.argv[1:]
 payload = {
     "schemaVersion": 1,
@@ -4207,6 +4364,10 @@ payload = {
     "rows": int(rows),
     "minRows": int(min_rows),
     "arcFrames": {"ref": int(ref_arc), "impl": int(impl_arc)},
+    "temporalWindows": {
+        "count": int(window_count),
+        "minSsim": float(window_min_ssim),
+    },
     "dimensionsClose": True,
     "reason": (
         "per-frame target-local delta is residue-dominated for this hover "
@@ -4236,10 +4397,13 @@ with open(out, "w", encoding="utf-8") as handle:
                 "$TARGET_RAW_ROWS" \
                 "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" \
                 "$((REF_LC - REF_FC))" \
-                "$((IMPL_LC - IMPL_FC))"
+                "$((IMPL_LC - IMPL_FC))" \
+                "$TARGET_MEAN_WINDOWS" \
+                "$TARGET_MEAN_WINDOW_MIN_SSIM"
               echo -e "${GREEN}  ✓ target temporal-mean delta parity: raw min ${TARGET_RAW_MIN}, material min ${TARGET_MATERIAL_MIN}, mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows (peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO}) — pass-by-target-mean-delta-parity${NC}"
             else
-              echo "  note: temporal-mean delta parity declined (mean-delta ssim ${TARGET_MEAN_SSIM}, peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO} over ${TARGET_MEAN_ROWS} averaged rows) — raw delta verdict stands"
+              # Modified by IMSsensory (fork): latka 64 - window min ssim in the note.
+              echo "  note: temporal-mean delta parity declined (mean-delta ssim ${TARGET_MEAN_SSIM}, peaks ref ${TARGET_MEAN_REF_PEAK} / impl ${TARGET_MEAN_IMPL_PEAK}, energy ratio ${TARGET_MEAN_ENERGY_RATIO} over ${TARGET_MEAN_ROWS} averaged rows; window min ssim ${TARGET_MEAN_WINDOW_MIN_SSIM} over ${TARGET_MEAN_WINDOWS} windows) — raw delta verdict stands"
             fi
           fi
         fi
@@ -4401,40 +4565,10 @@ if [[ -n "$TARGET_ROI_SELECTOR" \
     EARLY_RECEIPT_STATUS=2
     RESULTS="${RESULTS}| capture-phase | not-retryable (sparse-ssim-series) | ❌ |\n"
   else
-    REF_ARC_DURATION=$((REF_LC_RAW - REF_FC))
-    IMPL_ARC_DURATION=$((IMPL_LC_RAW - IMPL_FC))
-    ARC_DURATION_DELTA=$((REF_ARC_DURATION - IMPL_ARC_DURATION))
-    [ "$ARC_DURATION_DELTA" -ge 0 ] || ARC_DURATION_DELTA=$((-ARC_DURATION_DELTA))
-    ARC_EXTENSION_MAX_DELTA="$(awk -v fps="$FPS" 'BEGIN {
-      value = fps * 0.1
-      whole = int(value)
-      print(value > whole ? whole + 1 : whole)
-    }')"
-    if [ "$ARC_EXTENSION_MAX_DELTA" -gt "$VIDEO_COMPARE_ARC_DELTA" ]; then
-      ARC_EXTENSION_MAX_DELTA="$VIDEO_COMPARE_ARC_DELTA"
-    fi
-    CAPTURE_RETRY_WINDOW_SECONDS="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS"
-    # Only extend when BOTH sides contain a real, duration-compatible arc.
-    # One-side-static and materially different timelines remain hard evidence;
-    # they must not borrow the longer side's duration to widen the noise window.
-    if [ "$REF_ARC_DURATION" -gt 0 ] \
-      && [ "$IMPL_ARC_DURATION" -gt 0 ] \
-      && [ "$ARC_DURATION_DELTA" -le "$ARC_EXTENSION_MAX_DELTA" ]; then
-      REF_ARC_FRAMES=$((REF_ARC_DURATION + 1))
-      IMPL_ARC_FRAMES=$((IMPL_ARC_DURATION + 1))
-      CAPTURE_RETRY_WINDOW_SECONDS="$(awk \
-        -v base="$VIDEO_COMPARE_CAPTURE_EARLY_WINDOW_SECONDS" \
-        -v ref_frames="$REF_ARC_FRAMES" \
-        -v impl_frames="$IMPL_ARC_FRAMES" \
-        -v fps="$FPS" '
-        BEGIN {
-          observed = (ref_frames > impl_frames ? ref_frames : impl_frames) / fps
-          if (observed > 0.5) observed = 0.5
-          effective = observed > base ? observed : base
-          printf "%.6f", effective
-        }
-      ')"
-    fi
+    # Modified by IMSsensory (fork): latka 64 - the window computation moved
+    # verbatim into capture_retry_window_seconds (top of file) so the patch-59
+    # tier guard classifies at the same window; same globals, same values.
+    capture_retry_window_seconds
     python3 "$CAPTURE_RETRY_HELPER" \
     "$TARGET_RAW_SERIES" \
     "$SSIM_THRESHOLD" \

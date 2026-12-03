@@ -232,6 +232,32 @@ def record_attempt(
     )
 
 
+# Modified by IMSsensory (fork): latka 68 (IMSsensory) - the retry fingerprint
+# carries the dispatcher revision. Before, only the row producer script was
+# hashed, so a fix in the dispatcher itself (run-required-checks.sh, its two
+# Python helpers, or this module) could not lift a NO_PROGRESS receipt that the
+# dispatcher bug had produced. Freshness cache (check_inputs) does not read
+# this fingerprint and is unaffected.
+_DISPATCHER_ROOT = Path(__file__).resolve().parent.parent
+_DISPATCHER_REVISION_FILES = (
+    "scripts/verify/run-required-checks.sh",
+    "scripts/verify/run_required_helpers.py",
+    "scripts/verify/build_required_dispatch.py",
+    "ui_clone/check_iteration.py",
+)
+
+
+def _dispatcher_revision() -> str:
+    parts = []
+    for rel in _DISPATCHER_REVISION_FILES:
+        try:
+            digest = hashlib.sha256((_DISPATCHER_ROOT / rel).read_bytes()).hexdigest()
+        except OSError:
+            digest = "MISSING"
+        parts.append([rel, digest])
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def main(args: list[str]) -> int:
     command, ref_arg, *rest = args
     ref = Path(ref_arg)
@@ -335,6 +361,8 @@ def main(args: list[str]) -> int:
                         "AGENT_BROWSER_COLOR_SCHEME": os.environ.get("AGENT_BROWSER_COLOR_SCHEME"),
                     },
                     _stable(_read(ref / "verification-plan.json")),
+                    # Modified by IMSsensory (fork): latka 68 (IMSsensory).
+                    {"dispatcherRevision": _dispatcher_revision()},
                 ],
                 sort_keys=True,
             ).encode()
