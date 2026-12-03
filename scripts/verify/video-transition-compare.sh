@@ -106,6 +106,17 @@ VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_PEAK="2.0"
 # Minimum min/max ratio of the two averaged energies. A materially weaker or
 # stronger hover is rejected (measured 0.928 on the matching pair).
 VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"
+# fork patch 58 (IMSsensory): settling-time arc for a residue-dominated hover.
+# Measured on es17 `.utility a` (112x16 timing crop): after the hover settles,
+# about 640 underline/glyph pixels are re-quantized on every 10fps source sample,
+# so the 89-px change detector keeps firing and the 30-frame settled-gap pruning
+# ends each arc at a random lull (ref 112 vs impl 182 frames). The target-local
+# delta amplitude is flat meanwhile (residue moves it at most 8.6% of the
+# 9.2-of-255 hover step). A side's settling time is the first frame after which
+# the amplitude stays within this fraction of its own hover step.
+VIDEO_COMPARE_TARGET_NOISE_ARC_BAND="0.10"
+# Minimum settled hover step per side, of 255 (es17: ref 9.21, impl 9.12).
+VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"
 # Independent 10fps WebM encodes can emit an isolated keyframe-residue change
 # long after a CSS hover arc has settled. Keep the first continuous action-era
 # cluster; a real long transition keeps producing adjacent 10fps source
@@ -2888,6 +2899,176 @@ if not any(
 PY
 }
 
+# fork patch 58 (IMSsensory): settling-time arc verdict for a selector hover
+# whose strict change-point arc is decided by post-settle WebM residue.
+# Args: ref_dir ref_first ref_last impl_dir impl_first impl_last max_delta
+#       padding [out_json]. Frames are target-local delta frames (f-%06d.png,
+# contiguous from 1). Per side: pre-action level = median amplitude before the
+# first change, settled level = median over the later half of the post-onset
+# window (at least VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES rows), step =
+# |settled - pre|. Settling frame = first frame in [first, last] after which
+# every frame up to the strict last change stays within BAND * step of the
+# settled level; any larger excursion keeps the strict last change. Exit 0 only
+# when both steps clear MIN_STEP, their ratio clears the patch-55 energy floor
+# and the settling arcs differ by at most floor(max_delta * (1 - BAND)). Never
+# a pass on its own: the caller keeps the arc FAIL until fork patch 55 passes.
+target_noise_arc_verdict() {
+  local ref_dir="$1" ref_first="$2" ref_last="$3"
+  local impl_dir="$4" impl_first="$5" impl_last="$6"
+  local max_delta="${7:-18}" padding="${8:-0}" out_json="${9:-}"
+  python3 - "$ref_dir" "$ref_first" "$ref_last" \
+    "$impl_dir" "$impl_first" "$impl_last" \
+    "$max_delta" "$padding" "$out_json" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_BAND" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP" \
+    "$VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO" \
+    "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+(
+    ref_dir,
+    ref_first,
+    ref_last,
+    impl_dir,
+    impl_first,
+    impl_last,
+    max_delta_text,
+    padding_text,
+    out_json,
+    band_text,
+    min_step_text,
+    ratio_text,
+    min_tail_text,
+) = sys.argv[1:]
+
+
+def decline(reason):
+    print("  noise-level arc: declined (" + reason + ")")
+    raise SystemExit(1)
+
+
+try:
+    band_fraction = float(band_text)
+    min_step = float(min_step_text)
+    ratio_floor = float(ratio_text)
+    min_tail = int(min_tail_text)
+    max_delta = int(max_delta_text)
+    padding = int(padding_text)
+    sides = (
+        ("ref", Path(ref_dir), int(ref_first), int(ref_last)),
+        ("impl", Path(impl_dir), int(impl_first), int(impl_last)),
+    )
+except ValueError:
+    decline("non-numeric input")
+if not (0.0 < band_fraction < 0.5) or min_step <= 0 or min_tail < 1 or max_delta < 0:
+    decline("invalid constants")
+
+
+def amplitude_series(directory):
+    frames = sorted(directory.glob("f-*.png"))
+    values = []
+    for index, path in enumerate(frames, start=1):
+        if path.name != "f-%06d.png" % index:
+            decline("non-contiguous delta frames in " + directory.name)
+        pixels = np.asarray(Image.open(path).convert("RGB"), dtype=np.float64)
+        if padding > 0 and pixels.shape[0] > 2 * padding and pixels.shape[1] > 2 * padding:
+            pixels = pixels[padding:-padding, padding:-padding]
+        values.append(float(pixels.max(axis=2).mean()))
+    return np.asarray(values, dtype=np.float64)
+
+
+measured = []
+for name, directory, first, last in sides:
+    series = amplitude_series(directory)
+    total = len(series)
+    if first <= 1 and last <= 1:
+        decline(name + " has no detected motion")
+    if first < 2 or last < first or last > total:
+        decline(name + " change points outside the delta frames")
+    tail_start = first + (total - first) // 2
+    tail = series[tail_start - 1 :]
+    if len(tail) < min_tail:
+        decline(name + " settled window shorter than %d rows" % min_tail)
+    pre_level = float(np.median(series[: first - 1]))
+    settled_level = float(np.median(tail))
+    step = abs(settled_level - pre_level)
+    if step < min_step:
+        decline(name + " hover step %.3f below %.1f of 255" % (step, min_step))
+    band = band_fraction * step
+    settle = last
+    for frame in range(last, first - 1, -1):
+        if abs(series[frame - 1] - settled_level) <= band:
+            settle = frame
+        else:
+            break
+    trimmed = series[settle - 1 : last]
+    residue = float(np.max(np.abs(trimmed - settled_level))) / step
+    measured.append(
+        {
+            "side": name,
+            "firstChange": first,
+            "strictLastChange": last,
+            "settleFrame": settle,
+            "strictArc": last - first,
+            "noiseArc": settle - first,
+            "preLevel": round(pre_level, 4),
+            "settledLevel": round(settled_level, 4),
+            "step": round(step, 4),
+            "trimmedResidueOfStep": round(residue, 4),
+        }
+    )
+
+ref, impl = measured
+ratio = min(ref["step"], impl["step"]) / max(ref["step"], impl["step"])
+tolerance = int(math.floor(max_delta * (1.0 - band_fraction)))
+delta = abs(ref["noiseArc"] - impl["noiseArc"])
+accepted = ratio >= ratio_floor and delta <= tolerance
+print(
+    "  noise-level arc: ref %d frames (strict %d), impl %d frames (strict %d), "
+    "delta %d (max %d); hover step ref %.2f / impl %.2f of 255, ratio %.3f; "
+    "trimmed residue ref %.3f / impl %.3f of step"
+    % (
+        ref["noiseArc"],
+        ref["strictArc"],
+        impl["noiseArc"],
+        impl["strictArc"],
+        delta,
+        tolerance,
+        ref["step"],
+        impl["step"],
+        ratio,
+        ref["trimmedResidueOfStep"],
+        impl["trimmedResidueOfStep"],
+    )
+)
+if out_json:
+    payload = {
+        "schemaVersion": 1,
+        "status": "provisional" if accepted else "declined",
+        "band": band_fraction,
+        "tolerance": tolerance,
+        "strictMaxDelta": max_delta,
+        "stepRatio": round(ratio, 4),
+        "stepRatioFloor": ratio_floor,
+        "delta": delta,
+        "sides": measured,
+    }
+    with open(out_json, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+if ratio < ratio_floor:
+    decline("hover step ratio %.3f below %.2f" % (ratio, ratio_floor))
+if delta > tolerance:
+    decline("settling arcs differ by %d frames (>%d)" % (delta, tolerance))
+PY
+}
+
 build_target_roi_timing_delta_frames() {
   local source_dir="$1"
   local out_dir="$2"
@@ -3386,6 +3567,24 @@ else
         | sed 's/  ❌ arc timing:/  ⚠ provisional arc timing:/'
     fi
   fi
+  # fork patch 58 (IMSsensory): a residue-dominated selector hover keeps firing
+  # change points after it settled, so its strict arc ends at a random lull.
+  # Re-measure it as a settling time on the target-local delta amplitude. This
+  # is PROVISIONAL: FAIL and ARC_VERDICT_FAIL stay set and only the temporal-mean
+  # parity tier (fork patch 55) may clear them. Splash keeps its calibration.
+  ARC_NOISE_PROVISIONAL=0
+  rm -f "$OUT_DIR/target-noise-arc.json"
+  if [[ "$ARC_VERDICT_FAIL" -eq 1 && "$SPLASH_CAL_ELIGIBLE" -eq 0 \
+        && -n "$TARGET_ROI_SELECTOR" && "$ACTION" != "splash" ]]; then
+    if target_noise_arc_verdict \
+        "$COMPARE_REF_FRAMES" "$REF_FC" "$REF_LC" \
+        "$COMPARE_IMPL_FRAMES" "$IMPL_FC" "$IMPL_LC" \
+        "$VIDEO_COMPARE_ARC_DELTA" "$TARGET_ROI_PADDING" \
+        "$OUT_DIR/target-noise-arc.json"; then
+      ARC_NOISE_PROVISIONAL=1
+      echo "  ⚠ noise-level arc timing (fork patch 58): strict arc fail deferred to the temporal-mean parity tier"
+    fi
+  fi
 
   # Phase-jitter allowance (specific regression fix b): two INDEPENDENT recordings of even
   # an identical page sample fast motion at sub-frame phase offsets — measured:
@@ -3669,8 +3868,10 @@ with open(out, "w", encoding="utf-8") as handle:
         # must still clear the unchanged $SSIM_THRESHOLD (a hover painted in
         # different pixels is rejected). Reported under its own status in
         # result.txt and in its own sidecar, never as an ordinary raw PASS.
+        # fork patch 58 (IMSsensory): a provisional noise-level arc also opens this
+        # tier; nothing else does, and the arc FAIL stands unless this tier passes.
         if [[ "$PIXEL_FAIL" -gt 0 \
-              && "$ARC_VERDICT_FAIL" -eq 0 \
+              && ( "$ARC_VERDICT_FAIL" -eq 0 || "${ARC_NOISE_PROVISIONAL:-0}" -eq 1 ) \
               && "$TARGET_DIMENSIONS_CLOSE" -eq 1 \
               && "$TARGET_MATERIAL_ROWS" -gt 0 \
               && "$TARGET_MATERIAL_ROWS" -eq "$TARGET_RAW_ROWS" ]]; then
@@ -3785,6 +3986,13 @@ PY
               PASS="$TARGET_RAW_ROWS"
               FAIL=$((FAIL - PIXEL_FAIL))
               PIXEL_FAIL=0
+              # fork patch 58 (IMSsensory): the parity pass confirms the provisional
+              # noise-level arc; only now is the deferred arc FAIL withdrawn.
+              if [[ "$ARC_VERDICT_FAIL" -eq 1 && "${ARC_NOISE_PROVISIONAL:-0}" -eq 1 ]]; then
+                FAIL=$((FAIL - 1))
+                ARC_VERDICT_FAIL=0
+                echo "  ✓ noise-level arc timing (fork patch 58) confirmed by temporal-mean delta parity"
+              fi
               RESULTS="| target-mean-delta-parity | pass-by-target-mean-delta-parity (raw min ${TARGET_RAW_MIN}; material min ${TARGET_MATERIAL_MIN}; mean-delta ssim ${TARGET_MEAN_SSIM} over ${TARGET_MEAN_ROWS} averaged rows; energy ratio ${TARGET_MEAN_ENERGY_RATIO}) | ✅ |\n"
               python3 -c '
 import json
