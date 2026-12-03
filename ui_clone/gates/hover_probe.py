@@ -41,6 +41,9 @@ SIZE_DELTA_PX = 1.0
 # fork patch 56 (IMSsensory): a delta of one whole CSS pixel on either box
 # axis counts as a size change (a 1 px border-bottom is a real hover paint);
 # sub-pixel layout jitter stays below the unchanged 1.0 px threshold.
+# fork patch 56b (IMSsensory): the eps applies ONLY to a box axis the spec
+# entry declares (plan sizeAxes, Codex UU1); an undeclared width keeps the
+# author's strict `> SIZE_DELTA_PX` and an undeclared height is not read.
 SIZE_DELTA_EPS = 1e-6
 OPACITY_DELTA = 0.05
 
@@ -78,10 +81,11 @@ _CHANNEL_PROPS = {
     "size": ("width", "max-width", "maxwidth", "height", "padding", "gap"),
     "color": ("background", "color", "border", "fill", "stroke"),
     "opacity": ("opacity",),
-    # fork patch 56: a :hover rule that STARTS a CSS animation moves the node
-    # through @keyframes transform; the name key covers the transform channel
-    # on the static path, the forced-hover snapshot proves it live.
-    "transform": ("transform", "scale", "translate", "rotate", "animation"),
+    # fork patch 56b (IMSsensory): `animation` removed from the static keys
+    # (Codex UU4). The property name does not say WHAT the keyframes animate,
+    # so a colour pulse static-verified transform. A hover-started animation
+    # proves transform only through the measured / forced snapshot path.
+    "transform": ("transform", "scale", "translate", "rotate"),
 }
 
 
@@ -98,6 +102,29 @@ def _channels_from_property(prop: str) -> list[str]:
     if any(k in prop for k in ("transform", "scale", "translate", "rotate")):
         out.append("transform")
     return out
+
+
+_SIZE_AXIS_NAMES = {
+    "width": ("width", "minwidth", "maxwidth"),
+    "height": ("height", "minheight", "maxheight"),
+}
+
+
+def _size_axes_from_property(prop: str) -> list[str]:
+    """fork patch 56b (IMSsensory): box axes the spec entry itself declares.
+
+    Only exact width/height names (and their min/max forms) declare an axis;
+    a pseudo-element token (``::before:height``) sizes another box than the
+    probed anchor rect, and borderWidth / lineHeight are not box axes."""
+    axes: list[str] = []
+    for token in prop.lower().split(","):
+        name = token.strip().replace("-", "")
+        if not name or name.startswith("::"):
+            continue
+        for axis, names in _SIZE_AXIS_NAMES.items():
+            if name in names and axis not in axes:
+                axes.append(axis)
+    return axes
 
 
 def build_plan(ref_dir: Path) -> list[dict[str, Any]]:
@@ -130,6 +157,11 @@ def build_plan(ref_dir: Path) -> list[dict[str, Any]]:
             affected = str(entry.get("affectedTarget") or "").strip()
             if affected:
                 plan["affectedTarget"] = affected
+            # fork patch 56b (IMSsensory): the axes the spec declares; only
+            # those get the one-whole-pixel (>= with eps) size rule.
+            axes = _size_axes_from_property(str(animation.get("property") or ""))
+            if "size" in channels and axes:
+                plan["sizeAxes"] = axes
             plans.append(plan)
 
     try:
@@ -208,17 +240,36 @@ def build_plan(ref_dir: Path) -> list[dict[str, Any]]:
     return plans
 
 
-def _rect_grew(before: dict, after: dict) -> bool:
-    """fork patch 56: size delta on the larger of the two box axes.
+def _declared_axes(axes: Any) -> set[str]:
+    """fork patch 56b (IMSsensory): sanitised plan sizeAxes."""
+    if isinstance(axes, str):
+        axes = [axes]
+    if not isinstance(axes, (list, tuple, set)):
+        return set()
+    return {str(a) for a in axes if str(a) in ("width", "height")}
 
-    Legacy samples carry no height (treated as 0 on both sides, so the
-    width-only behaviour is unchanged for them)."""
+
+def _rect_grew(before: dict, after: dict, axes: Any = ()) -> bool:
+    """fork patch 56b (IMSsensory): SIGNED box growth.
+
+    Codex UU2: abs() passed a 1 px SHRINK as the declared growth; the
+    author's forced path was signed. Codex UU1: legacy width-only samples
+    at exactly 1.0 px must stay False. So a declared axis (plan sizeAxes)
+    counts one whole CSS pixel (>= with eps), an undeclared width keeps the
+    author's strict `> SIZE_DELTA_PX`, an undeclared height is not read.
+    Without sizeAxes this is the author's forced-path rule exactly."""
+    declared = _declared_axes(axes)
     try:
-        dw = abs(float(after.get("width") or 0) - float(before.get("width") or 0))
-        dh = abs(float(after.get("height") or 0) - float(before.get("height") or 0))
+        dw = float(after.get("width") or 0) - float(before.get("width") or 0)
+        dh = float(after.get("height") or 0) - float(before.get("height") or 0)
     except (TypeError, ValueError):
         return False
-    return max(dw, dh) + SIZE_DELTA_EPS >= SIZE_DELTA_PX
+    if "width" in declared:
+        if dw + SIZE_DELTA_EPS >= SIZE_DELTA_PX:
+            return True
+    elif dw > SIZE_DELTA_PX:
+        return True
+    return "height" in declared and dh + SIZE_DELTA_EPS >= SIZE_DELTA_PX
 
 
 def _animation_started(before: dict, after: dict) -> bool:
@@ -240,9 +291,16 @@ def _affected_moved(before: dict, after: dict) -> bool:
     return _animation_started(b, a)
 
 
-def _delta(channel: str, before: dict, after: dict) -> bool:
+def _delta(channel: str, before: dict, after: dict, size_axes: Any = ()) -> bool:
     if channel == "size":
-        return _rect_grew(before, after)
+        # fork patch 56b (IMSsensory): the author's event-path width rule
+        # (|dw| > 1.0) verbatim; a declared axis adds only SIGNED growth.
+        try:
+            if abs(float(after.get("width") or 0) - float(before.get("width") or 0)) > SIZE_DELTA_PX:
+                return True
+        except (TypeError, ValueError):
+            return False
+        return _rect_grew(before, after, size_axes)
     if channel == "color":
         return (
             str(before.get("bg")) != str(after.get("bg"))
@@ -347,6 +405,8 @@ def evaluate_entry(
     before: dict[str, Any] = before_raw if isinstance(before_raw, dict) else {}
     after_raw = sample.get("after")
     after: dict[str, Any] = after_raw if isinstance(after_raw, dict) else {}
+    # fork patch 56b (IMSsensory): box axes the spec entry declares.
+    size_axes = sorted(_declared_axes(entry.get("sizeAxes")))
 
     css_all = all(_css_covers(c, css_props) for c in channels) if channels else False
     if not found:
@@ -379,11 +439,13 @@ def evaluate_entry(
     forced: dict[str, Any] = forced_raw if isinstance(forced_raw, dict) else {}
 
     def _forced_grew() -> bool:
-        # fork patch 56: either axis, one whole pixel counts.
-        return bool(forced) and _rect_grew(before, forced)
+        # fork patch 56b (IMSsensory): signed growth; one whole pixel counts
+        # only on a declared axis (Codex UU1, UU2).
+        return bool(forced) and _rect_grew(before, forced, size_axes)
 
     def _channel_status(c: str) -> str:
-        if _delta(c, before, after):
+        # fork patch 56b (IMSsensory): size reads the declared axes.
+        if _delta(c, before, after, size_axes):
             return "verified"
         if c == "size" and forced:
             return "verified" if _forced_grew() else "fail"
@@ -413,7 +475,8 @@ def evaluate_entry(
             bool(sample.get("offScreen"))
             and channels
             and all(c == "size" for c in channels)
-            and not any(_delta(c, before, after) for c in channels)
+            # fork patch 56b (IMSsensory): same declared axes as above.
+            and not any(_delta(c, before, after, size_axes) for c in channels)
             and not _forced_grew()
             and not any(_css_covers(c, css_props) for c in channels)
         ):

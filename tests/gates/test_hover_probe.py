@@ -721,7 +721,9 @@ def _box_sample(*, w: float, h: float) -> dict:
 
 
 def test_one_px_height_growth_under_forced_hover_verifies() -> None:
-    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    # fork patch 56b (IMSsensory): entry 03 declares the height axis
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
     s = _box_sample(w=199.406, h=18.75)
     s["forcedHover"] = dict(s["before"], height=19.75)
     verdict = evaluate_entry(entry, s)
@@ -729,14 +731,18 @@ def test_one_px_height_growth_under_forced_hover_verifies() -> None:
 
 
 def test_one_px_height_growth_via_events_verifies() -> None:
-    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    # fork patch 56b (IMSsensory): entry 03 declares the height axis
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
     s = _box_sample(w=199.406, h=18.75)
     s["after"]["height"] = 19.75
     assert evaluate_entry(entry, s)["status"] == "verified"
 
 
 def test_sub_pixel_height_jitter_under_forced_hover_still_fails() -> None:
-    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    # fork patch 56b (IMSsensory): entry 03 declares the height axis
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
     s = _box_sample(w=199.406, h=18.75)
     s["forcedHover"] = dict(s["before"], height=19.15)
     verdict = evaluate_entry(entry, s)
@@ -744,7 +750,9 @@ def test_sub_pixel_height_jitter_under_forced_hover_still_fails() -> None:
 
 
 def test_dropped_height_change_under_forced_hover_still_fails() -> None:
-    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"]}
+    # fork patch 56b (IMSsensory): entry 03 declares the height axis
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
     s = _box_sample(w=199.406, h=18.75)
     s["forcedHover"] = dict(s["before"])
     assert evaluate_entry(entry, s)["status"] == "fail"
@@ -807,9 +815,126 @@ def test_affected_descendant_unchanged_under_forced_hover_still_fails() -> None:
     assert verdict["status"] == "fail", verdict
 
 
-def test_hover_animation_rule_statically_covers_transform() -> None:
+def test_hover_animation_rule_alone_does_not_cover_transform() -> None:
+    # fork patch 56b (IMSsensory, Codex UU4): the `animation` name does not
+    # say what the keyframes animate; without a measured transform change
+    # the rule is not transform coverage.
     entry = {"id": "09", "selectors": [".footer__items a"], "channels": ["transform"]}
     s = _footer_sample()
     s["cssHoverProps"] = ["animation: 2s ease 0s infinite normal none running bounce"]
-    assert evaluate_entry(entry, s)["status"] == "static-verified"
+    assert evaluate_entry(entry, s)["status"] == "fail"
 
+
+# ── fork patch 56b (IMSsensory): Codex round-1 mutants UU1, UU2, UU4 and the two
+# live entries (03 height +1.000 px, 09 svg bounce animation) through build_plan ──
+
+_SPEC_03 = {
+    "id": "03-auto-hover-3", "trigger": "hover", "target": ".button--text",
+    "affectedTarget": None, "changedProperties": None,
+    "animation": {"type": "css-hover", "property": "::before:opacity, borderColor, height",
+                  "changedProperties": ["::before:opacity", "borderColor", "height"]},
+}
+_SPEC_09 = {
+    "id": "09-auto-hover-11", "trigger": "hover", "target": ".footer__items a",
+    "affectedTarget": ".footer__items a .fi__text svg", "changedProperties": None,
+    "animation": {"type": "css-hover", "property": "transform",
+                  "changedProperties": ["transform"]},
+}
+
+
+def _plans(tmp_path: Path, *rows: dict) -> dict:
+    (tmp_path / "transition-spec.json").write_text(
+        json.dumps({"transitions": list(rows)}), encoding="utf-8")
+    return {p["id"]: p for p in build_plan(tmp_path)}
+
+
+def test_plan_carries_declared_size_axes(tmp_path: Path) -> None:
+    plans = _plans(
+        tmp_path, _SPEC_03, _SPEC_09,
+        {"id": "w", "trigger": "hover", "target": ".w", "animation": {"property": "maxWidth"}},
+        {"id": "p", "trigger": "hover", "target": ".p",
+         "animation": {"property": "::after:height, color"}},
+    )
+    assert plans["03-auto-hover-3"]["channels"] == ["size", "color", "opacity"]
+    assert plans["03-auto-hover-3"]["sizeAxes"] == ["height"]
+    assert plans["w"]["sizeAxes"] == ["width"]
+    assert "sizeAxes" not in plans["09-auto-hover-11"]
+    # a pseudo-element height sizes another box: no declared anchor axis
+    assert "sizeAxes" not in plans["p"]
+
+
+def test_uu1_legacy_width_only_exactly_one_px_forced_stays_fail() -> None:
+    # author: forced width growth must be strictly > 1.0 px
+    entry = {"id": "x", "selectors": [".nav_label_container"], "channels": ["size"]}
+    s = _size_sample(width_before=10.0, forced_width=11.0)
+    assert evaluate_entry(entry, s)["status"] == "fail"
+    s = _size_sample(width_before=10.0, forced_width=11.5)
+    assert evaluate_entry(entry, s)["status"] == "verified"
+
+
+def test_uu1_legacy_width_only_exactly_one_px_event_stays_fail() -> None:
+    entry = {"id": "x", "selectors": [".label"], "channels": ["size"]}
+    s = _sample(found=True, width_before=10.0, width_after=11.0)
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_uu1_undeclared_height_growth_is_not_size_proof() -> None:
+    entry = {"id": "x", "selectors": [".x"], "channels": ["size"]}
+    s = _box_sample(w=100.0, h=20.0)
+    s["forcedHover"] = dict(s["before"], height=24.0)
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_uu2_one_px_height_shrink_under_forced_hover_fails() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
+    s = _box_sample(w=100.0, h=20.0)
+    s["forcedHover"] = dict(s["before"], height=19.0)
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_uu2_one_px_height_shrink_via_events_fails() -> None:
+    entry = {"id": "03", "selectors": [".button--text"], "channels": ["size"],
+             "sizeAxes": ["height"]}
+    s = _box_sample(w=100.0, h=20.0)
+    s["after"]["height"] = 19.0
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_uu2_width_shrink_under_forced_hover_fails_even_when_declared() -> None:
+    entry = {"id": "x", "selectors": [".x"], "channels": ["size"], "sizeAxes": ["width"]}
+    s = _size_sample(width_before=92.0, forced_width=0.0)
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_uu4_colour_only_hover_animation_does_not_cover_transform() -> None:
+    entry = {"id": "a", "selectors": [".a"], "channels": ["transform"]}
+    idle = {"width": 100, "transform": "none", "animationName": "none"}
+    for props in (["animation-name: pulse-color"],
+                  ["animation: 1s ease 0s infinite normal none running colorpulse"]):
+        s = {"found": True, "cssHoverProps": props, "before": dict(idle), "after": dict(idle)}
+        assert evaluate_entry(entry, s)["status"] == "fail", props
+        s["forcedHover"] = dict(idle)
+        assert evaluate_entry(entry, s)["status"] == "fail", props
+
+
+def test_live_03_height_plus_one_px_passes_through_plan(tmp_path: Path) -> None:
+    entry = _plans(tmp_path, _SPEC_03)["03-auto-hover-3"]
+    s = _box_sample(w=199.406, h=18.75)
+    s["cssHoverProps"] = ["color: var(--black)", "border-bottom-color: var(--base-color)",
+                          "opacity: 1"]
+    s["forcedHover"] = dict(s["before"], height=19.75)
+    assert evaluate_entry(entry, s)["status"] == "static-verified"
+    # the same rules but no forced height growth: size fails (no size rule)
+    s["forcedHover"] = dict(s["before"])
+    assert evaluate_entry(entry, s)["status"] == "fail"
+
+
+def test_live_09_svg_bounce_passes_through_plan(tmp_path: Path) -> None:
+    entry = _plans(tmp_path, _SPEC_09)["09-auto-hover-11"]
+    s = _footer_sample()
+    s["cssHoverProps"] = ["animation: 2s ease 0s infinite normal none running bounce"]
+    s["forcedHover"] = dict(
+        s["before"], affected=dict(_SVG_IDLE, animationName="bounce",
+                                   transform="matrix(1, 0, 0, 1, 1.97428, 0)"))
+    assert evaluate_entry(entry, s)["status"] == "verified"
