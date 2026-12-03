@@ -91,16 +91,32 @@ _cleanup_owned_sessions() {  # <prefix> <phase>
 _CACHE_HELPER="$SCRIPT_DIR/section-reference-cache.py"
 _cache_key=""
 _cache_hit=0
+# Modified by IMSsensory (fork): latka 77c (IMSsensory) - the dispatcher keeps
+# only tail -3 of this script, so the key and rc lines also go to a key log
+# (truncated per run) and are repeated after PASS 2B.
+_KEY_LOG="$OUT_DIR/sections/section-compare-frozen-key.txt"
+: > "$_KEY_LOG" 2>/dev/null || true
+_explain_line=""
+_outcome_line=""
+_pass1_rcs=""
+_keylog() {  # <line>: stdout and the key log
+  printf '%s\n' "$1"
+  printf '%s\n' "$1" >> "$_KEY_LOG" 2>/dev/null || true
+}
 if [ "${SECTION_REFERENCE_CACHE:-1}" = "1" ] && [ -f "$_CACHE_HELPER" ]; then
   _cache_key="$(EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" key "$OUT_DIR" "$REF_URL")" || _cache_key=""
   # Modified by IMSsensory (fork): log the key components and, against the newest
   # entry, which component moved, so a cache miss is diagnosable from the run log.
   if [ -n "$_cache_key" ]; then
-    EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" explain "$OUT_DIR" "$REF_URL" || true
+    # Modified by IMSsensory (fork): latka 77c (IMSsensory) - explain to the key log.
+    _explain_line="$(EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" explain "$OUT_DIR" "$REF_URL")" || _explain_line=""
+    if [ -n "$_explain_line" ]; then _keylog "$_explain_line"; fi
   fi
-  if [ -n "$_cache_key" ] && python3 "$_CACHE_HELPER" restore "$OUT_DIR" "$_cache_key"; then
+  if [ -n "$_cache_key" ] && _restore_out="$(python3 "$_CACHE_HELPER" restore "$OUT_DIR" "$_cache_key")"; then
     _cache_hit=1
-    echo "section-compare-frozen: validated reference/calibration cache hit; capturing implementation fresh"
+    if [ -n "$_restore_out" ]; then _keylog "$_restore_out"; fi
+    _outcome_line="section-compare-frozen: validated reference/calibration cache hit; capturing implementation fresh"
+    _keylog "$_outcome_line"
   fi
 fi
 if [ "$_cache_hit" != "1" ]; then
@@ -142,7 +158,9 @@ for _pass1_attempt in 1 2; do
   _pass1_rc=$?
   set -e
   # Modified by IMSsensory (fork): log rc and snapshot this attempt's per-section rows.
-  echo "section-compare-frozen: pass 1 attempt ${_pass1_attempt} rc=${_pass1_rc}"
+  # Modified by IMSsensory (fork): latka 77c (IMSsensory) - to the key log too.
+  _keylog "section-compare-frozen: pass 1 attempt ${_pass1_attempt} rc=${_pass1_rc}"
+  _pass1_rcs="${_pass1_rcs}${_pass1_rcs:+, }attempt ${_pass1_attempt} rc=${_pass1_rc}"
   if [ -n "$_cache_key" ]; then
     python3 "$_CACHE_HELPER" snapshot "$OUT_DIR" pass1 "$_SEED_DIR/pass1.stamp" || true
   fi
@@ -271,7 +289,8 @@ EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" RECATCH_REF=0 SECTION_SKIP_IMPL_RESIZE=1 \
   >"$OUT_DIR/sections/section-compare-frozen-pass2a.log" 2>&1
 _calib_rc=$?
 set -e
-echo "section-compare-frozen: pass 2a rc=${_calib_rc}"
+# Modified by IMSsensory (fork): latka 77c (IMSsensory) - to the key log too.
+_keylog "section-compare-frozen: pass 2a rc=${_calib_rc}"
 if [ -n "$_cache_key" ]; then
   python3 "$_CACHE_HELPER" snapshot "$OUT_DIR" calib "$_SEED_DIR/calib.stamp" || true
 fi
@@ -321,8 +340,14 @@ fi
 if [ -n "$_cache_key" ]; then
   # Modified by IMSsensory (fork): ref url as 6th argument so the entry stores its key
   # components (same env as the key call).
-  EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" seed-save "$OUT_DIR" \
-    "$_cache_key" "$_pass1_rc" "$_calib_rc" "$REF_URL" || true
+  # Modified by IMSsensory (fork): latka 77c (IMSsensory) - seed-save lines to the
+  # key log; the saved / NOT saved line is repeated after PASS 2B.
+  _seed_out="$(EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" python3 "$_CACHE_HELPER" seed-save "$OUT_DIR" \
+    "$_cache_key" "$_pass1_rc" "$_calib_rc" "$REF_URL")" || true
+  if [ -n "$_seed_out" ]; then
+    while IFS= read -r _seed_line; do _keylog "$_seed_line"; done <<<"$_seed_out"
+    _outcome_line="$(printf '%s\n' "$_seed_out" | grep -m1 -E 'reference cache (saved|NOT saved)')" || _outcome_line=""
+  fi
 fi
 fi
 
@@ -341,5 +366,16 @@ if ! _cleanup_owned_sessions "$_measurement_session" "pass 2b"; then
     exit "$_measurement_rc"
   fi
   exit 2
+fi
+# Modified by IMSsensory (fork): latka 77c (IMSsensory) - the last three stdout
+# lines are the ones run-required-checks.sh keeps: rc summary, explain, outcome.
+if [ -n "$_cache_key" ]; then
+  if [ "$_cache_hit" = "1" ]; then
+    _keylog "section-compare-frozen: pass 1 and pass 2a skipped (cache hit); pass 2b rc=${_measurement_rc}; key log ${_KEY_LOG}"
+  else
+    _keylog "section-compare-frozen: pass 1 ${_pass1_rcs:-not run}; pass 2a rc=${_calib_rc:-not run}; pass 2b rc=${_measurement_rc}; key log ${_KEY_LOG}"
+  fi
+  if [ -n "$_explain_line" ]; then printf '%s\n' "$_explain_line"; fi
+  if [ -n "$_outcome_line" ]; then printf '%s\n' "$_outcome_line"; fi
 fi
 exit "$_measurement_rc"

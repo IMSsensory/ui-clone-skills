@@ -41,6 +41,19 @@ def digest(path: Path) -> str:
 
 # Modified by IMSsensory (fork): key_parts() builds the payload, cache_key() hashes
 # it, explain() logs one digest per component so a miss names what moved.
+# Modified by IMSsensory (fork): latka 77c (IMSsensory) - section-compare.sh
+# reads `status` of <DIR>/ref-screenshot-asset.json in every pass, the ref/ref
+# self-passes included; "fail" turns off the pass-by-dssim-strict and
+# pass-by-perceptual tiers, so the self-pass FAIL rows (and the seed audit)
+# depend on it. Only that bit enters the key; the impl counters stay out.
+def _refshot_status(out: Path) -> str:
+    try:
+        data = json.loads((out / 'ref-screenshot-asset.json').read_text())
+        return 'fail' if data.get('status', '') == 'fail' else 'clean'
+    except (OSError, ValueError, AttributeError):
+        return 'clean'
+
+
 def key_parts(out: Path, url: str, env: Mapping[str, str]) -> dict:
     roots = {out.resolve()}
     if env.get('REF_ROOT_DIR'):
@@ -85,6 +98,8 @@ def key_parts(out: Path, url: str, env: Mapping[str, str]) -> dict:
     # window rolled the key at every TTL boundary, so an entry seeded at 14:59
     # was unreachable at 15:00. Expiry is still enforced: restore() refuses an
     # entry whose own creation age is >= ttl, and save() replaces such an entry.
+    # Modified by IMSsensory (fork): latka 77c (IMSsensory) - perceptual veto bit.
+    settings['ref-screenshot-asset.json:status'] = _refshot_status(out.resolve())
     return {'schema': 1, 'url': url, 'inputs': inputs, 'settings': settings,
             'ttl': ttl}
 
@@ -459,6 +474,10 @@ def phase_failures(record, rc: int, groups: list[str]) -> tuple[dict | None, str
         if not failing or summary.get('fail') != len(failing) or summary.get('skip', 0) != 0:
             return None, f'{group}: FAIL rows {failing} do not explain rc=1 (summary {summary})'
         found[group] = failing
+    # Modified by IMSsensory (fork): latka 77c (IMSsensory) - fail-closed: rc=1
+    # with every viewport at exit 0 and no FAIL row anywhere is not explained.
+    if not any(found.values()):
+        return None, f'rc=1 but no FAIL row in any group (viewport exits {exits})'
     return found, 'ok'
 
 
