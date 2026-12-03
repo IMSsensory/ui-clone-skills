@@ -3870,7 +3870,25 @@ with open(out, "w", encoding="utf-8") as handle:
         # result.txt and in its own sidecar, never as an ordinary raw PASS.
         # fork patch 58 (IMSsensory): a provisional noise-level arc also opens this
         # tier; nothing else does, and the arc FAIL stands unless this tier passes.
+        # fork patch 59 (IMSsensory): residue is pervasive (es15: 262 of 262 rows
+        # below threshold); raw failures confined to the capture-onset window and
+        # followed by passing rows are the author's capture-phase signature. The
+        # author's helper classifies the raw series at its 0.5s window cap
+        # (MAX_EARLY_WINDOW_SECONDS); on exit 0 this tier is not attempted and the
+        # capture-phase block below decides (receipt or FAIL). Narrows only.
+        TARGET_MEAN_ONSET_CONFINED=0
         if [[ "$PIXEL_FAIL" -gt 0 \
+              && -n "${TARGET_RAW_SERIES:-}" \
+              && -s "${TARGET_RAW_SERIES:-/dev/null}" \
+              && -f "$CAPTURE_RETRY_HELPER" ]] \
+           && python3 "$CAPTURE_RETRY_HELPER" \
+                "$TARGET_RAW_SERIES" "$SSIM_THRESHOLD" "$FPS" "0.5" /dev/null \
+                "$TARGET_ROI_SELECTOR" >/dev/null 2>&1; then
+          TARGET_MEAN_ONSET_CONFINED=1
+          echo "  note: temporal-mean delta parity not attempted (fork patch 59): every raw failure sits in the capture-onset window — capture-phase evidence, not residue"
+        fi
+        if [[ "$PIXEL_FAIL" -gt 0 \
+              && "$TARGET_MEAN_ONSET_CONFINED" -eq 0 \
               && ( "$ARC_VERDICT_FAIL" -eq 0 || "${ARC_NOISE_PROVISIONAL:-0}" -eq 1 ) \
               && "$TARGET_DIMENSIONS_CLOSE" -eq 1 \
               && "$TARGET_MATERIAL_ROWS" -gt 0 \
