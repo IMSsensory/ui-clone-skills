@@ -5,6 +5,12 @@ WebM residue (es17 `.utility a`: ref 112 vs impl 182 frames while both
 amplitude curves had settled by f-059 / f-069). These tests drive the
 `target_noise_arc_verdict` helper extracted from video-transition-compare.sh on
 synthetic target-local delta frames and pin its wiring into the verdict flow.
+
+Modified by IMSsensory (fork): latka 60 (IMSsensory). The settling frame is now
+measured on a 5-row running median of the amplitude with a 0.20 band, and the
+arc delta must pass at bands 0.17, 0.20 and 0.23. The es18 tests replay the
+amplitude series measured on the live es18 recording (latka 58 declined it:
+raw 10% arcs ref 50 / impl 70) and derived fixtures that must still fail.
 """
 
 from __future__ import annotations
@@ -110,17 +116,38 @@ def _write_frames(directory: Path, curve: np.ndarray) -> None:
         Image.fromarray(image).save(directory / f"f-{frame:06d}.png")
 
 
+def _write_exact_frames(directory: Path, curve: np.ndarray) -> None:
+    """Modified by IMSsensory (fork): latka 60 - frames whose inner mean
+    max-channel amplitude equals the curve to 1/1792 of a level, so a measured
+    amplitude series replays without the 0.14-level pixel quantization."""
+    directory.mkdir(parents=True)
+    for frame in range(1, FRAMES + 1):
+        total = max(0.0, float(curve[frame])) * INNER_PIXELS
+        lit = min(INNER_PIXELS, int(total // 255))
+        inner = np.zeros(INNER_PIXELS, dtype=np.uint8)
+        inner[:lit] = 255
+        if lit < INNER_PIXELS:
+            inner[lit] = min(255, int(round(total - lit * 255)))
+        image = np.full(
+            (INNER_H + 2 * PADDING, INNER_W + 2 * PADDING, 3), 255, dtype=np.uint8
+        )
+        image[PADDING:-PADDING, PADDING:-PADDING, 0] = inner.reshape(INNER_H, INNER_W)
+        image[PADDING:-PADDING, PADDING:-PADDING, 1:] = 0
+        Image.fromarray(image).save(directory / f"f-{frame:06d}.png")
+
+
 def _run(
     tmp_path: Path,
     ref_curve: np.ndarray,
     impl_curve: np.ndarray,
     ref_marks: tuple[int, int],
     impl_marks: tuple[int, int],
+    writer=_write_frames,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
     ref_dir = tmp_path / "ref-delta-frames"
     impl_dir = tmp_path / "impl-delta-frames"
-    _write_frames(ref_dir, ref_curve)
-    _write_frames(impl_dir, impl_curve)
+    writer(ref_dir, ref_curve)
+    writer(impl_dir, impl_curve)
     out_json = tmp_path / "target-noise-arc.json"
     proc = subprocess.run(
         [
@@ -166,7 +193,8 @@ def test_noise_arc_accepts_es17_shaped_residue_extended_arcs(tmp_path: Path) -> 
     assert sides["impl"]["strictArc"] == 182
     assert sides["ref"]["noiseArc"] <= 30
     assert sides["impl"]["noiseArc"] <= 30
-    assert payload["delta"] <= payload["tolerance"] == 16
+    # Modified by IMSsensory (fork): latka 60 - band 0.20 gives floor(18 * 0.8).
+    assert payload["delta"] <= payload["tolerance"] == 14
     assert "noise-level arc: ref" in proc.stdout
 
 
@@ -255,3 +283,173 @@ def test_noise_arc_is_provisional_and_only_opens_mean_delta_parity() -> None:
     pass_status = script.index("pass-by-target-mean-delta-parity (raw min")
     declined = script.index("note: temporal-mean delta parity declined")
     assert withdrawal < pass_status < declined
+
+
+# Modified by IMSsensory (fork): latka 60 - es18 fixtures. Amplitude series of
+# the live es18 recording (`.utility a`, 112x16 inner crop of the target-local
+# delta frames, padding 12), mean max-channel of 255 per extracted 60fps row,
+# rounded to 0.001 and run-length encoded as value*rows. Strict change-point
+# marks of that run: ref 39-213, impl 39-179.
+ES18_REF = (
+    "0*2 0.22*2 0.295*34 3.735*4 3.714*2 5.176*4 5.201*2 7.129*6 7.124*2 7.214*2 "
+    "8.369*2 7.814*2 8.107*2 8.054*2 8.181*2 8.174*2 8.564*4 8.565*4 8.498*4 "
+    "8.487*4 8.696*4 8.688*2 9.181*4 9.182*4 9.133*2 9.161*2 9.507*2 9.505*6 "
+    "9.532*2 9.723*4 9.743*2 10.319*12 10.377*4 10.321*2 10.319*2 9.969*6 "
+    "9.982*4 9.927*4 9.968*2 9.964*2 9.971*2 9.977*2 9.979*6 9.956*4 9.628*12 "
+    "9.626*16 9.645*2 9.644*2 9.648*2 9.637*4 9.598*4 9.588*4 9.597*6 9.603*30 "
+    "25.686*2 8.773*22 8.792*6 8.794*2 8.815*4 8.814*2 8.816*2 8.818*4"
+)
+ES18_IMPL = (
+    "0*2 0.103*2 0.271*34 3.959*4 3.908*2 5.488*4 5.546*2 7.248*2 7.246*4 "
+    "7.231*2 7.754*4 8.457*4 8.478*2 9.25*2 9.244*6 9.318*2 9.718*2 9.71*2 "
+    "9.702*4 9.867*2 9.855*4 9.811*4 9.753*2 9.75*2 9.797*2 9.907*4 7.91*2 "
+    "9.313*8 9.834*2 9.751*2 9.761*4 9.97*4 9.915*2 9.969*2 9.713*6 9.662*4 "
+    "9.679*2 9.671*2 9.675*2 9.73*2 9.925*6 9.926*2 9.925*2 9.951*2 9.924*2 "
+    "9.901*2 9.763*4 9.776*4 9.695*2 9.698*2 9.299*14 9.295*2 9.285*20 "
+    "9.319*12 9.25*2 9.291*4 9.247*2 9.281*6 9.247*2 9.281*2 9.247*2 9.281*2 "
+    "9.247*2 9.281*4 9.247*2 25.354*2 8.792*22 8.81*2 8.805*6 8.774*6 "
+    "8.778*2 8.755*4"
+)
+ES18_REF_MARKS = (39, 213)
+ES18_IMPL_MARKS = (39, 179)
+ES18_SCHEMA_V1_KEYS = {
+    "schemaVersion", "status", "band", "tolerance", "strictMaxDelta",
+    "stepRatio", "stepRatioFloor", "delta", "sides",
+}
+ES18_SIDE_V1_KEYS = {
+    "side", "firstChange", "strictLastChange", "settleFrame", "strictArc",
+    "noiseArc", "preLevel", "settledLevel", "step", "trimmedResidueOfStep",
+}
+
+
+def _es18_curve(encoded: str) -> np.ndarray:
+    values: list[float] = []
+    for token in encoded.split():
+        value, _, rows = token.partition("*")
+        values.extend([float(value)] * int(rows or "1"))
+    assert len(values) == FRAMES
+    return np.asarray([0.0] + values)
+
+
+def _sides(payload: dict[str, object]) -> dict[str, dict[str, object]]:
+    return {side["side"]: side for side in payload["sides"]}  # type: ignore[index]
+
+
+@needs_python_imaging
+def test_latka60_es18_recording_settles_equally_and_is_provisional(tmp_path: Path) -> None:
+    ref = _es18_curve(ES18_REF)
+    impl = _es18_curve(ES18_IMPL)
+
+    proc, payload = _run(
+        tmp_path, ref, impl, ES18_REF_MARKS, ES18_IMPL_MARKS, writer=_write_exact_frames
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["schemaVersion"] == 2
+    assert payload["status"] == "provisional"
+    assert ES18_SCHEMA_V1_KEYS <= set(payload)
+    sides = _sides(payload)
+    for side in sides.values():
+        assert ES18_SIDE_V1_KEYS <= set(side)
+    assert payload["method"] == "median-filtered-band-sweep"
+    assert payload["bands"] == [0.17, 0.2, 0.23]
+    assert payload["tolerances"] == [14, 14, 13]
+    assert sides["ref"]["noiseArc"] == 22
+    assert sides["impl"]["noiseArc"] == 20
+    assert payload["deltas"] == [4, 2, 10]
+    assert payload["worstMargin"] == 3
+    assert abs(sides["ref"]["step"] - 9.308) < 0.01
+    assert abs(sides["impl"]["step"] - 9.01) < 0.01
+    # latka 58's raw 10% band on the same frames still reads the live decline.
+    assert sides["ref"]["rawNoiseArc"] == 50
+    assert sides["impl"]["rawNoiseArc"] == 70
+    assert payload["rawDelta"] == 20 > payload["rawTolerance"] == 16
+
+
+@needs_python_imaging
+def test_latka60_es18_with_impl_ramp_stretched_twice_is_declined(tmp_path: Path) -> None:
+    # Same recording, but the implementation plays its whole post-onset curve
+    # at half speed: a genuinely twice-as-long hover transition.
+    ref = _es18_curve(ES18_REF)
+    impl = _es18_curve(ES18_IMPL)
+    first = ES18_IMPL_MARKS[0]
+    stretched = impl.copy()
+    for frame in range(first, FRAMES + 1):
+        stretched[frame] = impl[first + (frame - first) // 2]
+
+    proc, payload = _run(
+        tmp_path, ref, stretched, ES18_REF_MARKS, ES18_IMPL_MARKS, writer=_write_exact_frames
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert payload["delta"] > payload["tolerance"]
+    assert "settling arcs differ" in proc.stdout
+
+
+@needs_python_imaging
+def test_latka60_es18_real_late_change_ends_the_settling_arc_after_it(tmp_path: Path) -> None:
+    # A real repaint of 40% of the hover step for 12 rows (two 10fps samples,
+    # f-150..f-161) inside impl's strict arc, long after it settled: the
+    # settling frame cannot precede the end of that repaint at any band.
+    ref = _es18_curve(ES18_REF)
+    impl = _es18_curve(ES18_IMPL)
+    impl[150:162] -= 0.4 * 9.01
+
+    proc, payload = _run(
+        tmp_path, ref, impl, ES18_REF_MARKS, ES18_IMPL_MARKS, writer=_write_exact_frames
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    impl_side = _sides(payload)["impl"]
+    assert impl_side["settleFrame"] == 162
+    assert impl_side["settleFrameBandLow"] == 162
+    assert impl_side["settleFrameBandHigh"] == 162
+    assert payload["delta"] > payload["tolerance"]
+
+
+@needs_python_imaging
+def test_latka60_median_keeps_a_two_source_frame_change(tmp_path: Path) -> None:
+    # The median drops a one-source-frame dip (2 rows, es18 impl f-105), but a
+    # 40% change that lasts two source frames (4 rows) must survive it.
+    ref = _es18_curve(ES18_REF)
+    impl = _es18_curve(ES18_IMPL)
+    impl[150:154] -= 0.4 * 9.01
+
+    proc, payload = _run(
+        tmp_path, ref, impl, ES18_REF_MARKS, ES18_IMPL_MARKS, writer=_write_exact_frames
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert _sides(payload)["impl"]["settleFrame"] >= 153
+
+
+@needs_python_imaging
+def test_latka60_verdict_on_the_band_edge_is_declined(tmp_path: Path) -> None:
+    # ref hovers at 0.19 of its step below the settled level for 40 rows: the
+    # nominal 0.20 band calls it settled (delta 2), the 0.17 band does not.
+    ref = _es18_curve(ES18_REF)
+    impl = _es18_curve(ES18_IMPL)
+    ref[61:101] = 9.603 - 0.19 * 9.308
+
+    proc, payload = _run(
+        tmp_path, ref, impl, ES18_REF_MARKS, ES18_IMPL_MARKS, writer=_write_exact_frames
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    assert payload["delta"] <= payload["tolerance"]
+    assert payload["worstMargin"] < 0
+    assert "hinges on the band edge" in proc.stdout
+
+
+def test_latka60_constants() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_BAND="0.20"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_BAND_SPREAD="0.03"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS="5"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND="0.10"\n' in script
+    # Thresholds outside the settling estimate are untouched by latka 60.
+    assert '\nVIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"\n' in script
+    assert '\nVIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"\n' in script

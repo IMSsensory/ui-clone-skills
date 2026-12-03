@@ -114,7 +114,30 @@ VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO="0.75"
 # delta amplitude is flat meanwhile (residue moves it at most 8.6% of the
 # 9.2-of-255 hover step). A side's settling time is the first frame after which
 # the amplitude stays within this fraction of its own hover step.
-VIDEO_COMPARE_TARGET_NOISE_ARC_BAND="0.10"
+# Modified by IMSsensory (fork): latka 60 - the band now applies to the
+# median-filtered amplitude (FILTER_ROWS below) and is 0.20 of the hover step.
+# Measured on two recordings of the same page (es17, es18 `.utility a`): a
+# one-source-frame dip (2 extracted rows at impl es18 f-105, 15% of step) alone
+# moved impl's raw 10% settle frame to f-109, and a slow creep after the ramp
+# (ref es18 f-063..f-106, up to 16.6% of step after filtering; absent in es17
+# ref) moved ref's to f-089. Between the two recordings the raw 10% settle
+# frame of the same side moved 30 (ref) and 40 (impl) frames; filtered at 0.20
+# it moved 2 frames on each side. 0.20 clears the measured creep and stays at
+# half of a real 40% late change, which still keeps the strict last change.
+VIDEO_COMPARE_TARGET_NOISE_ARC_BAND="0.20"
+# Modified by IMSsensory (fork): latka 60 - the arc delta must also hold at
+# BAND - SPREAD and BAND + SPREAD, so a verdict never rests on a residue that
+# sits on the band edge (es18 deltas 4 / 2 / 10 frames at 0.17 / 0.20 / 0.23).
+VIDEO_COMPARE_TARGET_NOISE_ARC_BAND_SPREAD="0.03"
+# Modified by IMSsensory (fork): latka 60 - centered median width, in extracted
+# rows. The raw WebMs are 30fps CFR extracted at 60fps (one source frame = 2
+# rows), so 5 rows drop any single-source-frame excursion and keep any change
+# that lasts two source frames or longer (a 10fps capture sample is 6 rows).
+VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS="5"
+# Modified by IMSsensory (fork): latka 60 - latka 58's raw 10% band. It is
+# still measured and written as raw* fields of target-noise-arc.json, for
+# comparison only; it decides nothing.
+VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND="0.10"
 # Minimum settled hover step per side, of 255 (es17: ref 9.21, impl 9.12).
 VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP="2.0"
 # Independent 10fps WebM encodes can emit an isolated keyframe-residue change
@@ -2912,17 +2935,28 @@ PY
 # when both steps clear MIN_STEP, their ratio clears the patch-55 energy floor
 # and the settling arcs differ by at most floor(max_delta * (1 - BAND)). Never
 # a pass on its own: the caller keeps the arc FAIL until fork patch 55 passes.
+# Modified by IMSsensory (fork): latka 60 - the settling frame is measured on
+# the amplitude after a centered FILTER_ROWS median (single-source-frame codec
+# excursions removed), with BAND 0.20, and the arc delta must stay within
+# floor(max_delta * (1 - band)) at BAND - SPREAD, BAND and BAND + SPREAD alike.
+# latka 58's raw 10% settling is still measured and written as raw* fields of
+# target-noise-arc.json (schemaVersion 2), for comparison only.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"
   local max_delta="${7:-18}" padding="${8:-0}" out_json="${9:-}"
+  # Modified by IMSsensory (fork): latka 60 - three more constants: band
+  # spread, median filter rows and the raw (latka 58) comparison band.
   python3 - "$ref_dir" "$ref_first" "$ref_last" \
     "$impl_dir" "$impl_first" "$impl_last" \
     "$max_delta" "$padding" "$out_json" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_BAND" \
     "$VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP" \
     "$VIDEO_COMPARE_TARGET_MEAN_DELTA_ENERGY_RATIO" \
-    "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" <<'PY'
+    "$VIDEO_COMPARE_TARGET_MEAN_DELTA_MIN_FRAMES" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_BAND_SPREAD" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS" \
+    "$VIDEO_COMPARE_TARGET_NOISE_ARC_RAW_BAND" <<'PY'
 import json
 import math
 import sys
@@ -2945,6 +2979,9 @@ from PIL import Image
     min_step_text,
     ratio_text,
     min_tail_text,
+    band_spread_text,
+    filter_rows_text,
+    raw_band_text,
 ) = sys.argv[1:]
 
 
@@ -2960,6 +2997,10 @@ try:
     min_tail = int(min_tail_text)
     max_delta = int(max_delta_text)
     padding = int(padding_text)
+    # Modified by IMSsensory (fork): latka 60 - spread, filter width, raw band.
+    band_spread = float(band_spread_text)
+    filter_rows = int(filter_rows_text)
+    raw_band = float(raw_band_text)
     sides = (
         ("ref", Path(ref_dir), int(ref_first), int(ref_last)),
         ("impl", Path(impl_dir), int(impl_first), int(impl_last)),
@@ -2968,6 +3009,17 @@ except ValueError:
     decline("non-numeric input")
 if not (0.0 < band_fraction < 0.5) or min_step <= 0 or min_tail < 1 or max_delta < 0:
     decline("invalid constants")
+# Modified by IMSsensory (fork): latka 60 - the swept bands must stay inside
+# (0, 0.5) and the median window must be odd so it stays centered.
+if (
+    not (0.0 <= band_spread < band_fraction)
+    or band_fraction + band_spread >= 0.5
+    or filter_rows < 1
+    or filter_rows % 2 == 0
+    or not (0.0 < raw_band < 0.5)
+):
+    decline("invalid constants")
+bands = (band_fraction - band_spread, band_fraction, band_fraction + band_spread)
 
 
 def amplitude_series(directory):
@@ -2981,6 +3033,29 @@ def amplitude_series(directory):
             pixels = pixels[padding:-padding, padding:-padding]
         values.append(float(pixels.max(axis=2).mean()))
     return np.asarray(values, dtype=np.float64)
+
+
+# Modified by IMSsensory (fork): latka 60 - centered running median. One raw
+# 30fps source frame spans 2 extracted rows, so a 5-row window drops a
+# one-source-frame codec dip or keyframe spike and keeps anything longer.
+def median_filtered(series, rows):
+    half = rows // 2
+    return np.asarray(
+        [float(np.median(series[max(0, i - half) : i + half + 1])) for i in range(len(series))],
+        dtype=np.float64,
+    )
+
+
+# Modified by IMSsensory (fork): latka 60 - the latka 58 backward scan, on a
+# deviation series already expressed as a fraction of the hover step.
+def settling_frame(deviation, first, last, band):
+    settle = last
+    for frame in range(last, first - 1, -1):
+        if deviation[frame - 1] <= band:
+            settle = frame
+        else:
+            break
+    return settle
 
 
 measured = []
@@ -3000,15 +3075,16 @@ for name, directory, first, last in sides:
     step = abs(settled_level - pre_level)
     if step < min_step:
         decline(name + " hover step %.3f below %.1f of 255" % (step, min_step))
-    band = band_fraction * step
-    settle = last
-    for frame in range(last, first - 1, -1):
-        if abs(series[frame - 1] - settled_level) <= band:
-            settle = frame
-        else:
-            break
-    trimmed = series[settle - 1 : last]
-    residue = float(np.max(np.abs(trimmed - settled_level))) / step
+    # Modified by IMSsensory (fork): latka 60 - settle on the filtered
+    # deviation at three bands; keep latka 58's raw 10% settle for comparison.
+    deviation = np.abs(median_filtered(series, filter_rows) - settled_level) / step
+    raw_deviation = np.abs(series - settled_level) / step
+    settle_low, settle, settle_high = (
+        settling_frame(deviation, first, last, band) for band in bands
+    )
+    raw_settle = settling_frame(raw_deviation, first, last, raw_band)
+    residue = float(np.max(deviation[settle - 1 : last]))
+    raw_residue = float(np.max(raw_deviation[raw_settle - 1 : last]))
     measured.append(
         {
             "side": name,
@@ -3021,14 +3097,30 @@ for name, directory, first, last in sides:
             "settledLevel": round(settled_level, 4),
             "step": round(step, 4),
             "trimmedResidueOfStep": round(residue, 4),
+            "settleFrameBandLow": settle_low,
+            "settleFrameBandHigh": settle_high,
+            "noiseArcBandLow": settle_low - first,
+            "noiseArcBandHigh": settle_high - first,
+            "rawSettleFrame": raw_settle,
+            "rawNoiseArc": raw_settle - first,
+            "rawTrimmedResidueOfStep": round(raw_residue, 4),
         }
     )
 
 ref, impl = measured
 ratio = min(ref["step"], impl["step"]) / max(ref["step"], impl["step"])
-tolerance = int(math.floor(max_delta * (1.0 - band_fraction)))
-delta = abs(ref["noiseArc"] - impl["noiseArc"])
-accepted = ratio >= ratio_floor and delta <= tolerance
+# Modified by IMSsensory (fork): latka 60 - one tolerance per swept band, each
+# with latka 58's floor(max_delta * (1 - band)) shortening of a linear ramp.
+tolerances = [int(math.floor(max_delta * (1.0 - band))) for band in bands]
+deltas = [
+    abs(ref[key] - impl[key]) for key in ("noiseArcBandLow", "noiseArc", "noiseArcBandHigh")
+]
+tolerance = tolerances[1]
+delta = deltas[1]
+worst_margin = min(limit - value for limit, value in zip(tolerances, deltas))
+raw_tolerance = int(math.floor(max_delta * (1.0 - raw_band)))
+raw_delta = abs(ref["rawNoiseArc"] - impl["rawNoiseArc"])
+accepted = ratio >= ratio_floor and worst_margin >= 0
 print(
     "  noise-level arc: ref %d frames (strict %d), impl %d frames (strict %d), "
     "delta %d (max %d); hover step ref %.2f / impl %.2f of 255, ratio %.3f; "
@@ -3047,9 +3139,35 @@ print(
         impl["trimmedResidueOfStep"],
     )
 )
+print(
+    "  noise-level arc bands %.2f/%.2f/%.2f (median %d rows): delta %d/%d/%d "
+    "(max %d/%d/%d), worst margin %d; raw %.2f band (latka 58): ref %d / impl %d, "
+    "delta %d (max %d)"
+    % (
+        bands[0],
+        bands[1],
+        bands[2],
+        filter_rows,
+        deltas[0],
+        deltas[1],
+        deltas[2],
+        tolerances[0],
+        tolerances[1],
+        tolerances[2],
+        worst_margin,
+        raw_band,
+        ref["rawNoiseArc"],
+        impl["rawNoiseArc"],
+        raw_delta,
+        raw_tolerance,
+    )
+)
 if out_json:
+    # Modified by IMSsensory (fork): latka 60 - schemaVersion 2 keeps every
+    # version 1 key; band/tolerance/delta/settleFrame/noiseArc now describe the
+    # filtered nominal band, and the new keys carry the sweep and raw readout.
     payload = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "status": "provisional" if accepted else "declined",
         "band": band_fraction,
         "tolerance": tolerance,
@@ -3058,6 +3176,16 @@ if out_json:
         "stepRatioFloor": ratio_floor,
         "delta": delta,
         "sides": measured,
+        "method": "median-filtered-band-sweep",
+        "filterRows": filter_rows,
+        "bandSpread": band_spread,
+        "bands": [round(band, 4) for band in bands],
+        "tolerances": tolerances,
+        "deltas": deltas,
+        "worstMargin": worst_margin,
+        "rawBand": raw_band,
+        "rawTolerance": raw_tolerance,
+        "rawDelta": raw_delta,
     }
     with open(out_json, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
@@ -3066,6 +3194,24 @@ if ratio < ratio_floor:
     decline("hover step ratio %.3f below %.2f" % (ratio, ratio_floor))
 if delta > tolerance:
     decline("settling arcs differ by %d frames (>%d)" % (delta, tolerance))
+# Modified by IMSsensory (fork): latka 60 - a pass at the nominal band that a
+# neighbouring band overturns sits on the band edge and is declined.
+if worst_margin < 0:
+    decline(
+        "settling arcs differ by %d/%d/%d frames (>%d/%d/%d) across bands "
+        "%.2f/%.2f/%.2f: verdict hinges on the band edge"
+        % (
+            deltas[0],
+            deltas[1],
+            deltas[2],
+            tolerances[0],
+            tolerances[1],
+            tolerances[2],
+            bands[0],
+            bands[1],
+            bands[2],
+        )
+    )
 PY
 }
 
