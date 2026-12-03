@@ -30,6 +30,11 @@
 #        Settled iff delta(maxScroll-50, maxScroll) is tiny on every axis.
 #     5. Repeat the last two positions without scrolling. Time-dependent
 #        changes make the probe inconclusive (exit 2), never a settled pass.
+#        A pinned candidate that LEAVES the DOM while the scroll position
+#        rests (carousel rotation replacing its nodes on a timer) is
+#        time-driven churn, reported under temporalMotion as confirmed
+#        time-only; a removal right after a scroll step with no timer
+#        churn evidence stays unmeasurable (fork patch 72).
 #     6. Recheck actual end position and document height after sampling;
 #        a stale endpoint cannot PASS. Unsettled candidates → FAIL.
 #
@@ -45,6 +50,10 @@
 #   SETTLE_MS         — scroll-step settle (default 600)
 #   OPACITY_EPS       — opacity delta epsilon (default 0.01)
 #   TRANSFORM_EPS_PX  — transform translate delta epsilon in px (default 1)
+#   REMOVAL_GRACE_MS  — a pinned candidate removed from the DOM within this
+#                       many ms after a real scroll step is attributed to
+#                       the step (unmeasurable), later removals at a resting
+#                       position to a timer (default 250)
 #
 # Exit: 0 = all settled across all viewports, 1 = stuck elements found,
 #       2 = setup error or time-contaminated measurement
@@ -66,6 +75,7 @@ WAIT_MS="${WAIT_MS:-1500}"
 SETTLE_MS="${SETTLE_MS:-600}"
 OPACITY_EPS="${OPACITY_EPS:-0.01}"
 TRANSFORM_EPS_PX="${TRANSFORM_EPS_PX:-1}"
+REMOVAL_GRACE_MS="${REMOVAL_GRACE_MS:-250}"
 
 mkdir -p "$REF_DIR"
 OUT="$REF_DIR/scroll-completion.json"
@@ -111,8 +121,24 @@ for VP in "${VPS[@]}"; do
     const OPACITY_EPS = $OPACITY_EPS;
     const TRANSFORM_EPS_PX = $TRANSFORM_EPS_PX;
     const SETTLE = $SETTLE_MS;
+    const REMOVAL_GRACE_MS = Number('$REMOVAL_GRACE_MS') || 250;
 
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    // fork patch 72 (IMSsensory): a pinned candidate that leaves the DOM on a
+    // timer (a carousel replacing its <img> nodes every N ms) is time-driven
+    // churn, the same class as time-only motion, not an interrupted probe.
+    // Every scroll goes through go(); lastScrollAt moves only on a REAL
+    // scroll step, so control samples taken at window.scrollY keep the clock
+    // and a removal can be attributed to elapsed time at a resting position.
+    let lastScrollAt = performance.now();
+    let lastScrollY = window.scrollY;
+    const go = (top) => {
+      const target = Math.max(0, top);
+      if (Math.abs(target - window.scrollY) > 2) lastScrollAt = performance.now();
+      window.scrollTo({ top: target, behavior: 'instant' });
+      lastScrollY = window.scrollY;
+    };
 
     const SKIP_TAGS = new Set(['SCRIPT','STYLE','META','LINK','HEAD','TITLE','NOSCRIPT','HTML','BODY','NEXT-ROUTE-ANNOUNCER']);
 
@@ -209,7 +235,7 @@ for VP in "${VPS[@]}"; do
       // Bound the traversal: infinite growth or a locked footer is inconclusive.
       for (let attempt = 0; attempt < 8; attempt++) {
         const before = liveMax();
-        window.scrollTo({ top: before, behavior: 'instant' });
+        go(before);
         await sleep(Math.max(SETTLE, 1500));
         endpoint = endpointState();
         stable = Math.abs(endpoint.maxScroll - before) <= 2 && endpoint.remaining <= 2
@@ -220,7 +246,7 @@ for VP in "${VPS[@]}"; do
     }
 
     // Step 1: snapshot at top.
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    go(0);
     await sleep(SETTLE);
     const top = snapshotAll();
 
@@ -234,7 +260,7 @@ for VP in "${VPS[@]}"; do
     }
 
     // Step 2: snapshot near bottom (gives us the set of scroll-changing elements).
-    window.scrollTo({ top: Math.max(0, maxScroll - 300), behavior: 'instant' });
+    go(Math.max(0, maxScroll - 300));
     await sleep(SETTLE);
     const mid = snapshotAll();
 
@@ -254,7 +280,44 @@ for VP in "${VPS[@]}"; do
       }
     }
 
+    // fork patch 72: receipt for every pinned candidate that leaves the DOM
+    // (ms since the last real scroll step, scroll position then and now),
+    // plus same-selector churn at a resting position as timer evidence.
+    const removals = new Map();
+    const churnBySelector = new Map();
+    const noteRemoved = (node) => {
+      const receipt = {
+        sinceScrollMs: Math.round(performance.now() - lastScrollAt),
+        scrollY: window.scrollY,
+        scrollYAfterLastScroll: lastScrollY,
+      };
+      const resting = Math.abs(receipt.scrollY - receipt.scrollYAfterLastScroll) <= 2;
+      const timed = resting && receipt.sinceScrollMs >= REMOVAL_GRACE_MS;
+      let sel = null;
+      try { sel = selectorOf(node); } catch (e) { sel = null; }
+      if (sel) {
+        const churn = churnBySelector.get(sel) || { timed: 0, withinGrace: 0 };
+        if (timed) churn.timed++; else churn.withinGrace++;
+        churnBySelector.set(sel, churn);
+      }
+      const idx = (typeof node.getAttribute === 'function') ? node.getAttribute('data-scrollprobe') : null;
+      if (idx !== null && idx !== undefined && !removals.has(String(idx))) {
+        removals.set(String(idx), { ...receipt, resting, timed });
+      }
+    };
+    const removalObserver = (typeof MutationObserver === 'function') ? new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of (record.removedNodes || [])) {
+          if (!node || node.nodeType !== 1 || node.isConnected) continue;
+          noteRemoved(node);
+          if (typeof node.querySelectorAll === 'function') node.querySelectorAll('[data-scrollprobe]').forEach(noteRemoved);
+        }
+      }
+    }) : null;
+    if (removalObserver) removalObserver.observe(document.documentElement, { childList: true, subtree: true });
+
     if (candidates.length === 0) {
+      if (removalObserver) removalObserver.disconnect();
       document.querySelectorAll('[data-scrollprobe]').forEach(e => e.removeAttribute('data-scrollprobe'));
       return JSON.stringify({ maxScroll, candidates: 0, stuck: [], endpoint: await reachEnd() });
     }
@@ -262,7 +325,7 @@ for VP in "${VPS[@]}"; do
     // Step 3: sample at three near-end positions. Settled iff delta between
     // last two is below epsilon on every axis.
     async function sampleAt(top) {
-      window.scrollTo({ top, behavior: 'instant' });
+      go(top);
       await sleep(SETTLE);
       const map = {};
       for (const c of candidates) {
@@ -282,7 +345,7 @@ for VP in "${VPS[@]}"; do
     // stuck. Recompute the live bottom before each sample so all three
     // samples sit at the true end of the document.
     // One full-depth pre-pass so growth has already happened before sampling.
-    window.scrollTo({ top: liveMax(), behavior: 'instant' });
+    go(liveMax());
     await sleep(SETTLE);
     const probeAtMinus150 = await sampleAt(Math.max(0, liveMax() - 150));
     const probeAtMinus50  = await sampleAt(Math.max(0, liveMax() - 50));
@@ -335,7 +398,33 @@ for VP in "${VPS[@]}"; do
       const cb = controlAtMax[c.idx];
       const cbFull = controlAtMaxFull[c.idx];
       if (!a || !b || !ca || !cb || !cbFull) {
-        unmeasurableTargets.push({selector: c.selector, reason: 'target missing during end-position probe'});
+        // fork patch 72: a node replaced by a timer at a resting scroll
+        // position is churn, not an interrupted probe. Evidence is the
+        // candidate's own removal receipt past the grace, or same-selector
+        // removals at a resting position (the carousel keeps rotating while
+        // the probe waits). No such evidence keeps the fail-closed verdict.
+        const removal = removals.get(String(c.idx)) || null;
+        const churn = churnBySelector.get(c.selector) || { timed: 0, withinGrace: 0 };
+        const timeDriven = !!removal && (removal.timed || churn.timed > 0);
+        if (timeDriven) {
+          temporalMotion.push({
+            selector: c.selector,
+            reason: 'removed from the DOM by time-driven churn (' + removal.sinceScrollMs
+              + ' ms after the last scroll step, ' + churn.timed
+              + ' same-selector removal(s) at a resting scroll position); not a stuck scroll endpoint',
+            confirmedTimeOnly: true,
+            removal: { ...removal, sameSelectorTimedRemovals: churn.timed, sameSelectorRemovalsWithinGrace: churn.withinGrace },
+          });
+          continue;
+        }
+        unmeasurableTargets.push({
+          selector: c.selector,
+          reason: removal
+            ? 'target removed ' + removal.sinceScrollMs + ' ms after a scroll step (grace ' + REMOVAL_GRACE_MS
+              + ' ms) with no same-selector churn at a resting scroll position'
+            : 'target missing during end-position probe',
+          ...(removal ? { removal } : {}),
+        });
         continue;
       }
       // A continuous timer/rAF-driven element drifts style at a FIXED scroll
@@ -389,6 +478,7 @@ for VP in "${VPS[@]}"; do
       }
     }
 
+    if (removalObserver) removalObserver.disconnect();
     document.querySelectorAll('[data-scrollprobe]').forEach(e => e.removeAttribute('data-scrollprobe'));
 
     return JSON.stringify({

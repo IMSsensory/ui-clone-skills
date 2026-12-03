@@ -170,26 +170,36 @@ def _execute_browser_probe(mode: str) -> dict:
     end = source.index(' 2>/dev/null)', start)
     quoted = source[start:end]
     proc = subprocess.run(['bash', '-c', "printf '%s' " + quoted],
-                          env=dict(os.environ, OPACITY_EPS='0.01', TRANSFORM_EPS_PX='1', SETTLE_MS='600'),
+                          env=dict(os.environ, OPACITY_EPS='0.01', TRANSFORM_EPS_PX='1', SETTLE_MS='600',
+                                   REMOVAL_GRACE_MS='250'),
                           capture_output=True, text=True, check=True, timeout=10)
     harness = r'''
 let ticks=0;
+let removed=false;
+// fork patch 72: 600 ms of probe time per tick, a MutationObserver stub
+// whose callback the harness fires itself, and the detached node shape.
+global.performance={now:()=>ticks*600};
+global.MutationObserver=class{constructor(cb){global.__removalCb=cb;} observe(){} disconnect(){}};
 const el = {
  tagName:'DIV', id:'card', className:'', attrs:{},
  getBoundingClientRect:()=>({width:100,height:100}),
  setAttribute(k,v){this.attrs[k]=v;}, removeAttribute(k){delete this.attrs[k];}
 };
+const detached = {nodeType:1,isConnected:false,tagName:'DIV',id:'card',className:'',
+ getAttribute:k=>(k in el.attrs)?el.attrs[k]:null, querySelectorAll:()=>[]};
+const fireRemoval=()=>{removed=true; global.__removalCb([{removedNodes:[detached]}]);};
 const html = {tagName:'HTML',parentElement:null,scrollHeight:5800,clientHeight:800};
 const body = {tagName:'BODY',parentElement:html,scrollHeight:5800,clientHeight:800,closest:()=>null};
 const landmark = {
  tagName:'MAIN',id:'page',className:'',parentElement:body,
  matches:()=>false,getBoundingClientRect:()=>({width:1000,height:2000,bottom:2000})
 };
-global.window={innerHeight:800,scrollY:0,scrollTo({top}){this.scrollY=top;}};
+global.window={innerHeight:800,scrollY:0,scrollTo({top}){this.scrollY=top;
+ if (MODE==='scroll-removal' && top===5000 && !removed && global.__removalCb) fireRemoval();}};
 global.document={documentElement:html,body,scrollingElement:html,
  querySelectorAll:s=>s.startsWith('main,') && (MODE==='root-overflow' || MODE==='fixed-landmark') ? [landmark]
    : s.includes('footer') ? [] : [el],
- querySelector:()=>MODE==='missing' && ticks>=4 ? null : el};
+ querySelector:()=>(MODE==='missing' && ticks>=4) || removed ? null : el};
 global.getComputedStyle=node=>{
  if (node===landmark) return {display:'block',position:MODE==='fixed-landmark'?'fixed':'static',overflowY:'visible'};
  if (node===body || node===html) return {display:'block',position:'static',overflowY:'auto'};
@@ -203,6 +213,7 @@ global.getComputedStyle=node=>{
 global.setTimeout=f=>{
  ticks++;
  if (MODE==='late-growth' && ticks===12) document.documentElement.scrollHeight=6200;
+ if (MODE==='timer-removal' && ticks===8) fireRemoval();
  f();
 };
 Promise.resolve(PROBE).then(x=>console.log(x));
@@ -284,6 +295,32 @@ def test_fixed_semantic_panel_is_not_a_document_endpoint_landmark() -> None:
     payload = _execute_browser_probe('fixed-landmark')
     assert payload['endpoint']['reached'] is True, payload
     assert payload['endpoint']['clippedLandmarks'] == [], payload
+
+
+def test_timer_driven_dom_removal_is_confirmed_time_only() -> None:
+    # fork patch 72: the candidate is replaced by a timer (tick 8 = the
+    # controlAtMinus50 wait, 1200 ms after the last real scroll step at an
+    # unchanged position). That is carousel churn, not an interrupted probe.
+    payload = _execute_browser_probe('timer-removal')
+    assert not payload.get('unmeasurableTargets'), payload
+    assert not payload['stuck'], payload
+    assert payload['temporalMotion'], payload
+    row = payload['temporalMotion'][0]
+    assert row['confirmedTimeOnly'] is True, payload
+    assert row['removal']['sinceScrollMs'] == 1200, payload
+    assert row['removal']['timed'] is True, payload
+    assert row['removal']['sameSelectorTimedRemovals'] == 1, payload
+
+
+def test_scroll_step_removal_stays_unmeasurable() -> None:
+    # fork patch 72: a removal fired BY the scroll step itself (0 ms after
+    # go(max), no same-selector churn at a resting position) keeps the
+    # fail-closed verdict.
+    payload = _execute_browser_probe('scroll-removal')
+    assert payload.get('unmeasurableTargets'), payload
+    assert not payload.get('temporalMotion'), payload
+    assert payload['unmeasurableTargets'][0]['removal']['sinceScrollMs'] == 0, payload
+    assert payload['unmeasurableTargets'][0]['removal']['timed'] is False, payload
 
 
 def test_missing_probe_target_cannot_disappear_into_a_pass() -> None:
