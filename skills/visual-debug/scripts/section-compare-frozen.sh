@@ -102,6 +102,11 @@ if [ "$_cache_hit" != "1" ]; then
 # Remove stale crops so a failed capture cannot appear materialized.
 rm -rf "$OUT_DIR/sections/ref" "$OUT_DIR/sections/ref-calib" "$OUT_DIR/sections/impl"
 rm -f "$OUT_DIR/sections/ref-sections.json" "$OUT_DIR/sections/impl-sections.json"
+# Modified by IMSsensory (fork): per-phase seed audit (rc + per-section rows of
+# PASS 1 and PASS 2A) so a nonzero reference pass can be judged for caching.
+_SEED_DIR="$OUT_DIR/sections/.frozen-seed"
+rm -rf "$_SEED_DIR"
+mkdir -p "$_SEED_DIR"
 # ── PASS 1: materialize the FROZEN ref baseline (ref-path capture, urls=ref/ref).
 # Viewport-aware materialization check: a single-viewport run freezes the ref at
 # top-level sections/ref/; a multi-viewport run fans out into
@@ -121,6 +126,8 @@ for _pass1_attempt in 1 2; do
   # into the very ghost session this retry is meant to avoid.
   _pass1_session="$(_internal_session "base-a${_pass1_attempt}")"
   _pass1_last_log="$OUT_DIR/sections/section-compare-frozen-pass1-attempt${_pass1_attempt}.log"
+  # Modified by IMSsensory (fork): stamp, so the snapshot reads only this attempt's rows.
+  touch "$_SEED_DIR/pass1.stamp"
   set +e
   EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" RECATCH_REF=1 SECTION_SKIP_IMPL_RESIZE=1 \
     SECTION_CAPTURE_IMPL_IS_REFERENCE=1 \
@@ -129,6 +136,11 @@ for _pass1_attempt in 1 2; do
     >"$_pass1_last_log" 2>&1
   _pass1_rc=$?
   set -e
+  # Modified by IMSsensory (fork): log rc and snapshot this attempt's per-section rows.
+  echo "section-compare-frozen: pass 1 attempt ${_pass1_attempt} rc=${_pass1_rc}"
+  if [ -n "$_cache_key" ]; then
+    python3 "$_CACHE_HELPER" snapshot "$OUT_DIR" pass1 "$_SEED_DIR/pass1.stamp" || true
+  fi
   if ! _cleanup_owned_sessions "$_pass1_session" "pass 1 attempt ${_pass1_attempt}"; then
     if [ "$_pass1_rc" -ne 0 ]; then
       exit "$_pass1_rc"
@@ -243,14 +255,21 @@ for _vp in "$OUT_DIR/sections/viewports/"*/; do
   rm -f "${_vp}sections/impl/"*.png
 done
 _calib_session="$(_internal_session cal)"
+# Modified by IMSsensory (fork): PASS 2A output goes to its own log (was
+# /dev/null) and its rc is logged, so a skipped cache seed is diagnosable.
+touch "$_SEED_DIR/calib.stamp"
 set +e
 EXCLUDE_DYNAMIC="$EXCLUDE_DYNAMIC" RECATCH_REF=0 SECTION_SKIP_IMPL_RESIZE=1 \
   SECTION_CAPTURE_IMPL_IS_REFERENCE=1 \
   SECTION_CAPTURE_REQUIRE_SCROLL_CAP_NORMALIZED=1 \
   bash "$SECTION_COMPARE" "$REF_URL" "$REF_URL" "$_calib_session" "$OUT_DIR" \
-  >/dev/null 2>&1
+  >"$OUT_DIR/sections/section-compare-frozen-pass2a.log" 2>&1
 _calib_rc=$?
 set -e
+echo "section-compare-frozen: pass 2a rc=${_calib_rc}"
+if [ -n "$_cache_key" ]; then
+  python3 "$_CACHE_HELPER" snapshot "$OUT_DIR" calib "$_SEED_DIR/calib.stamp" || true
+fi
 if ! _cleanup_owned_sessions "$_calib_session" "pass 2a"; then
   if [ "$_calib_rc" -ne 0 ]; then
     exit "$_calib_rc"
@@ -285,10 +304,17 @@ if [ "$_calib_copied" != "1" ]; then
   exit 2
 fi
 
-# Only successful captures may seed a persistent cache. Nonzero comparisons
-# may still be measured for diagnosis but must never become reusable evidence.
-if [ -n "$_cache_key" ] && [ "$_pass1_rc" -eq 0 ] && [ "$_calib_rc" -eq 0 ]; then
-  python3 "$_CACHE_HELPER" save "$OUT_DIR" "$_cache_key" || true
+# Modified by IMSsensory (fork): a reference pass may seed the cache when it
+# exited 0, OR when it exited 1 and every FAIL row of that pass is a section the
+# reference itself cannot self-match (ref vs ref-calib, same classifier and
+# thresholds PASS 2B applies). Any other nonzero outcome (rc 2, stale or missing
+# result.json, MISSING/UNMEASURED/SKIP rows, FAIL on a self-matching section)
+# still never becomes reusable evidence. Decision and tolerated sections are
+# logged and stored in the entry manifest. PASS 2B recomputes ref-dynamic.json
+# from the cached ref + ref-calib pixels, so a hit classifies every section the
+# same way as the run that seeded it.
+if [ -n "$_cache_key" ]; then
+  python3 "$_CACHE_HELPER" seed-save "$OUT_DIR" "$_cache_key" "$_pass1_rc" "$_calib_rc" || true
 fi
 fi
 

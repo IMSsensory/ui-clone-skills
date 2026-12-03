@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+# Modified by IMSsensory (fork): subprocess runs the ref-dynamic classifier for the seed audit.
+import subprocess
 import sys
 import tempfile
 import time
@@ -67,8 +69,12 @@ def cache_key(out: Path, url: str, env: Mapping[str, str]) -> str:
                                 'UI_CLONE_REF_FROZEN_TTL_SEC')}
     settings['EXCLUDE_DYNAMIC'] = env.get('EXCLUDE_DYNAMIC', '1')
     ttl = min(86400, max(1, int(env.get('UI_CLONE_REF_FROZEN_TTL_SEC', '3600'))))
+    # Modified by IMSsensory (fork): no wall-clock expiryWindow in the key. The
+    # window rolled the key at every TTL boundary, so an entry seeded at 14:59
+    # was unreachable at 15:00. Expiry is still enforced: restore() refuses an
+    # entry whose own creation age is >= ttl, and save() replaces such an entry.
     payload = {'schema': 1, 'url': url, 'inputs': inputs, 'settings': settings,
-               'expiryWindow': int(time.time() // ttl), 'ttl': ttl}
+               'ttl': ttl}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -100,16 +106,60 @@ def complete(files: Iterable[str]) -> bool:
         for group, names in groups.items())
 
 
-def save(out: Path, key: str) -> bool:
+# Modified by IMSsensory (fork): helpers for save(). A group is the directory
+# holding ref-sections.json (sections/ or sections/viewports/<WxH>/sections).
+def _group(name: str) -> str:
+    path = Path(name)
+    return str(path.parent.parent if path.suffix == '.png' else path.parent)
+
+
+def _drop_stale_groups(files: dict[str, str]) -> dict[str, str]:
+    """Ignore a group made only of leftover JSON (no ref-sections.json, no crop).
+
+    A multi-viewport run never rewrites top-level sections/ref-runtime-sections.json,
+    ref-scroll-positions.json or ref-semantic-candidates.json left by an older
+    single-viewport run; before this, that orphan group made complete() false and
+    no entry was ever written. A group with any crop or ref-sections.json is kept,
+    so a partially captured group still fails complete().
+    """
+    groups: dict[str, set[str]] = {}
+    for name in files:
+        groups.setdefault(_group(name), set()).add(name)
+    live = {group for group, names in groups.items()
+            if f'{group}/ref-sections.json' in names
+            or any(name.endswith('.png') for name in names)}
+    return {name: value for name, value in files.items() if _group(name) in live}
+
+
+def _live_entry(target: Path, ttl: int) -> bool:
+    try:
+        manifest = json.loads((target / 'manifest.json').read_text())
+        age = time.time() - manifest['created']
+        return manifest.get('schema') == 1 and 0 <= age < ttl
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+# Modified by IMSsensory (fork): seed audit stored in the manifest; an EXPIRED
+# (or unreadable) entry for the same key is replaced, because keys no longer roll
+# hourly. A live entry is still never refreshed or overwritten.
+def save(out: Path, key: str, seed: Mapping | None = None, ttl: int = 3600) -> bool:
     base = out / '.section-reference-cache'
     base.mkdir(exist_ok=True)
     target = base / key
+    if target.is_symlink():
+        return False
     if target.exists():
-        return False  # Existing entries are never refreshed or overwritten.
+        if _live_entry(target, ttl):
+            return False  # Live entries are never refreshed or overwritten.
+        expired = Path(tempfile.mkdtemp(prefix='.expired-', dir=base))
+        target.rename(expired / 'entry')
+        shutil.rmtree(expired)
     files = {str(path.relative_to(out)): digest(path)
              for path in (out / 'sections').rglob('*')
              if path.is_file() and not path.is_symlink()
              and allowed(str(path.relative_to(out)))}
+    files = _drop_stale_groups(files)
     if not complete(files):
         return False
     temporary = Path(tempfile.mkdtemp(prefix='.pending-', dir=base))
@@ -119,7 +169,8 @@ def save(out: Path, key: str) -> bool:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(out / name, dest)
         (temporary / 'manifest.json').write_text(json.dumps(
-            {'schema': 1, 'key': key, 'created': time.time(), 'files': files}))
+            {'schema': 1, 'key': key, 'created': time.time(), 'files': files,
+             'seed': dict(seed or {})}))
         temporary.rename(target)
         return True
     finally:
@@ -165,6 +216,169 @@ def restore(out: Path, key: str, ttl: int) -> bool:
         return False
 
 
+# Modified by IMSsensory (fork): seed audit. A reference pass that exited 1 may
+# seed the cache only when every FAIL row of that pass is a section the reference
+# itself cannot self-match (ref vs ref-calib through lib/ref-dynamic-classify.py,
+# the same classifier and thresholds PASS 2B applies before its verdict).
+SEED_DIR = '.frozen-seed'
+_EXIT_RE = re.compile(r'^\[(\d+x\d+)\] exit: (\d+)\s*$')
+_FAILING = ('fail', 'saturated')
+
+
+def env_ttl(env: Mapping[str, str]) -> int:
+    return min(86400, max(0, int(env.get('UI_CLONE_REF_FROZEN_TTL_SEC', '3600'))))
+
+
+def group_dirs(out: Path) -> list[Path]:
+    viewports = sorted(path / 'sections'
+                       for path in (out / 'sections' / 'viewports').glob('*')
+                       if path.is_dir())
+    return viewports or [out / 'sections']
+
+
+def _mtime(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def snapshot(out: Path, phase: str, stamp: Path) -> dict:
+    """Record this phase's per-section rows; rows older than the stamp are stale."""
+    since = _mtime(stamp)
+    groups: dict[str, dict] = {}
+    dirs = group_dirs(out)
+    for group in dirs:
+        written = _mtime(group / 'result.json')
+        entry: dict = {'fresh': since is not None and written is not None and written >= since}
+        try:
+            data = json.loads((group / 'result.json').read_text(encoding='utf-8'))
+            entry['summary'] = data['summary']
+            entry['rows'] = [{'name': row['name'], 'status': row['status'],
+                              'severity': row.get('severity')} for row in data['sections']]
+        except (OSError, ValueError, KeyError, TypeError):
+            entry['fresh'] = False
+        groups[str(group.relative_to(out))] = entry
+    exits = None
+    if dirs != [out / 'sections']:
+        exits = {}
+        aggregate = out / 'sections' / 'result.txt'
+        written = _mtime(aggregate)
+        if since is not None and written is not None and written >= since:
+            for line in aggregate.read_text(encoding='utf-8', errors='replace').splitlines():
+                match = _EXIT_RE.match(line)
+                if match:
+                    exits[match.group(1)] = int(match.group(2))
+    record = {'schema': 1, 'phase': phase, 'groups': groups, 'viewportExits': exits}
+    folder = out / 'sections' / SEED_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f'{phase}.json').write_text(json.dumps(record, indent=2, sort_keys=True))
+    return record
+
+
+def phase_failures(record, rc: int, groups: list[str]) -> tuple[dict | None, str]:
+    """Return {group: [FAIL section names]} that fully explain rc, or (None, reason)."""
+    if rc != 1:
+        return None, f'rc={rc}; only 0, or 1 explained by FAIL rows, may seed'
+    if not isinstance(record, dict) or not isinstance(record.get('groups'), dict):
+        return None, 'no seed snapshot'
+    exits = record.get('viewportExits')
+    if exits is not None and set(exits) != {Path(group).parent.name for group in groups}:
+        return None, f'viewport exits {exits} do not cover {groups}'
+    found: dict[str, list[str]] = {}
+    for group in groups:
+        if exits is not None:
+            code = exits[Path(group).parent.name]
+            if code == 0:
+                found[group] = []
+                continue
+            if code != 1:
+                return None, f'{group}: viewport exit {code}'
+        entry = record['groups'].get(group)
+        if not isinstance(entry, dict) or not entry.get('fresh'):
+            return None, f'{group}: result.json missing or not from this pass'
+        failing = []
+        for row in entry.get('rows') or []:
+            status = row.get('status')
+            if status in _FAILING:
+                failing.append(row.get('name'))
+            elif status == 'pass' or (status == 'unknown'
+                                      and row.get('severity') == 'dynamic-parity'):
+                continue
+            else:
+                return None, f'{group}: row {row.get("name")} has status {status}'
+        summary = entry.get('summary') or {}
+        if not failing or summary.get('fail') != len(failing) or summary.get('skip', 0) != 0:
+            return None, f'{group}: FAIL rows {failing} do not explain rc=1 (summary {summary})'
+        found[group] = failing
+    return found, 'ok'
+
+
+def dynamic_sections(group: Path, env: Mapping[str, str]) -> set[str] | None:
+    """Ref-proven dynamic sections of a group, computed exactly as PASS 2B does."""
+    classifier = Path(__file__).resolve().parent / 'lib' / 'ref-dynamic-classify.py'
+    if not classifier.is_file():
+        return None
+    with tempfile.TemporaryDirectory(prefix='seed-classify-') as scratch:
+        work = Path(scratch)
+        for name in ('ref', 'ref-calib'):
+            (work / name).mkdir()
+            for png in sorted((group / name).glob('*.png')):
+                shutil.copyfile(png, work / name / png.name)
+        child = {**env,
+                 'SECTION_DYNAMIC_THRESHOLD': env.get('SECTION_DYNAMIC_REF_SELF_AE_PER_MPX', '2000'),
+                 'SECTION_FUZZ': env.get('SECTION_FUZZ', '8%'),
+                 'PYTHONPATH': os.pathsep.join(
+                     part for part in (str(ROOT), env.get('PYTHONPATH', '')) if part)}
+        try:
+            proc = subprocess.run([sys.executable, str(classifier), str(work)], env=child,
+                                  capture_output=True, text=True, timeout=900, check=False)
+            if proc.returncode != 0:
+                return None
+            data = json.loads((work / 'ref-dynamic.json').read_text())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    return {name for name, rec in data.items()
+            if isinstance(rec, dict) and rec.get('dynamic') is True}
+
+
+def seed_decision(out: Path, pass1_rc: int, calib_rc: int,
+                  env: Mapping[str, str]) -> tuple[bool, str, dict]:
+    groups = [str(group.relative_to(out)) for group in group_dirs(out)]
+    seed: dict = {'pass1Rc': pass1_rc, 'calibRc': calib_rc,
+                  'toleratedDynamicFailures': {}, 'refDynamic': {}}
+    if pass1_rc == 0 and calib_rc == 0:
+        return True, 'pass 1 and pass 2a exited 0', seed
+    failures: dict[str, dict] = {}
+    for phase, rc in (('pass1', pass1_rc), ('calib', calib_rc)):
+        if rc == 0:
+            continue
+        try:
+            record = json.loads((out / 'sections' / SEED_DIR / f'{phase}.json').read_text())
+        except (OSError, ValueError):
+            record = None
+        found, reason = phase_failures(record, rc, groups)
+        if found is None:
+            return False, f'{phase}: {reason}', seed
+        failures[phase] = found
+    for group in groups:
+        names = {name for found in failures.values() for name in found.get(group, [])}
+        if not names:
+            continue
+        dynamic = dynamic_sections(out / group, env)
+        if dynamic is None:
+            return False, f'{group}: ref-dynamic classification unavailable', seed
+        static = sorted(names - dynamic)
+        if static:
+            return False, f'{group}: FAIL on sections the reference self-matches: {static}', seed
+        seed['refDynamic'][group] = sorted(dynamic)
+        seed['toleratedDynamicFailures'][group] = {
+            phase: sorted(found[group]) for phase, found in failures.items() if found.get(group)}
+    return True, 'nonzero rc explained only by ref-dynamic sections', seed
+
+
 def main() -> int:
     mode, directory, value = sys.argv[1:4]
     out = Path(directory).resolve()
@@ -173,11 +387,45 @@ def main() -> int:
         return 0
     if mode == 'save':
         try:
-            return 0 if save(out, value) else 1
+            return 0 if save(out, value, None, env_ttl(os.environ)) else 1
         except OSError:
             return 1
-    ttl = min(86400, max(0, int(os.environ.get('UI_CLONE_REF_FROZEN_TTL_SEC', '3600'))))
-    return 0 if restore(out, value, ttl) else 1
+    if mode == 'snapshot':
+        try:
+            snapshot(out, value, Path(sys.argv[4]))
+        except OSError:
+            pass
+        return 0
+    if mode == 'seed-save':
+        try:
+            pass1_rc, calib_rc = int(sys.argv[4]), int(sys.argv[5])
+        except (IndexError, ValueError):
+            print('section-compare-frozen: reference cache NOT saved: bad rc arguments')
+            return 1
+        ok, reason, seed = seed_decision(out, pass1_rc, calib_rc, os.environ)
+        saved = False
+        if ok:
+            try:
+                saved = save(out, value, seed, env_ttl(os.environ))
+            except OSError:
+                saved = False
+            if not saved:
+                reason += '; live entry already present or capture incomplete'
+        tolerated = json.dumps(seed['toleratedDynamicFailures'], sort_keys=True)
+        print(f'section-compare-frozen: reference cache {"saved" if saved else "NOT saved"} '
+              f'(pass1 rc={pass1_rc}, pass2a rc={calib_rc}, key={value[:12]}): {reason}; '
+              f'tolerated dynamic FAIL rows: {tolerated}')
+        return 0 if saved else 1
+    ttl = env_ttl(os.environ)
+    if not restore(out, value, ttl):
+        return 1
+    try:
+        manifest = json.loads((out / '.section-reference-cache' / value / 'manifest.json').read_text())
+        print('section-compare-frozen: cache entry seed: '
+              + json.dumps(manifest.get('seed', {}), sort_keys=True))
+    except (OSError, ValueError):
+        pass
+    return 0
 
 
 if __name__ == '__main__':
