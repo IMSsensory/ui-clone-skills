@@ -35,6 +35,12 @@ Modified by IMSsensory (fork): latka 81 (IMSsensory). The mid-ramp passage
 stays as a settle cap at 36, written as schemaVersion 4. All six real
 recordings (es26, es27 added) are provisional with margin >= 4; every negative
 still declines; the latka 79 pins (es22 +6 cost, phase cliff) are unchanged.
+
+Modified by IMSsensory (fork): latka 84 - (IMSsensory). The settle cap is
+floor(5 * 18 / 3) = 30 (was 36): seven real recordings (es29 rebuilt from
+es26 ref + es27 impl) keep margin >= 4, the es18 ref hold declines from 29
+rows. 30% and 35% repaints starting at passage + 10 are pinned as declined
+against the rejected mild late dip rule; the es22 +6 cost stays.
 """
 
 from __future__ import annotations
@@ -895,7 +901,8 @@ def test_latka81_every_real_recording_is_provisional_with_margin(
         assert side["onsetFrame"] <= side["firstChange"]
     assert payload["midLevels"] == [0.6, 0.65, 0.7]
     assert payload["midTolerance"] == 9
-    assert payload["settleTolerance"] == 36
+    # Modified by IMSsensory (fork): latka 84 - settle cap 30 (was 36).
+    assert payload["settleTolerance"] == 30
     assert payload["midWorstMargin"] >= 4
     assert payload["settleWorstMargin"] >= 4
     assert payload["verdictWorstMargin"] >= 4
@@ -1029,3 +1036,97 @@ def test_latka81_constants() -> None:
     comment = script[start : script.index("target_noise_arc_verdict() {", start)]
     assert "26/14/14" in comment
     assert "2 * max_delta = 36" in comment
+
+
+# Modified by IMSsensory (fork): latka 84 (IMSsensory) tests - settle cap
+# floor(5 * max_delta / 3) = 30 and pins against the rejected mild late dip
+# rule (a run starting at passage + 9 .. window start, peak <= 0.37, ignored).
+def _latka84_step(curve: np.ndarray, first: int) -> float:
+    tail_start = first + (FRAMES - first) // 2
+    return float(np.median(curve[tail_start:]) - np.median(curve[1:first]))
+
+
+@needs_python_imaging
+def test_latka84_es29_recording_is_provisional_with_margin(tmp_path: Path) -> None:
+    # es29 replayed es26's ref video and es27's impl video bit for bit; the
+    # run kept its own change points (ref 39/151, impl 39/297).
+    ref, _ = _fixture("es26", "ref")
+    impl, _ = _fixture("es27", "impl")
+
+    proc, payload = _run(tmp_path, ref, impl, (39, 151), (39, 297), writer=_write_exact_frames)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["status"] == "provisional"
+    assert payload["finishDeltas"] == [0, 0, 0]
+    assert payload["settleTolerance"] == 30
+    assert payload["verdictWorstMargin"] >= 4
+
+
+@needs_python_imaging
+def test_latka84_es27_keeps_settle_margin_four(tmp_path: Path) -> None:
+    proc, payload = _run_fixture(tmp_path, "es27")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload["status"] == "provisional"
+    assert payload["finishDeltas"] == [26, 14, 14]
+    assert payload["settleTolerance"] == 30
+    assert payload["settleWorstMargin"] == 4
+
+
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("rows", "status", "deltas"),
+    [
+        (28, "provisional", [30, 2, 10]),
+        (29, "declined", [31, 2, 10]),
+        (30, "declined", [32, 2, 10]),
+        (34, "declined", [36, 2, 10]),
+    ],
+)
+def test_latka84_es18_ref_held_below_settled_declines_from_29_rows(
+    tmp_path: Path, rows: int, status: str, deltas: list[int]
+) -> None:
+    # Cap 36 passed this hold up to 34 rows; the mid passage never sees it.
+    ref, _ = _fixture("es18", "ref")
+    ref[61 : 61 + rows] = 9.603 - 0.19 * 9.308
+
+    proc, payload = _run_fixture(tmp_path, "es18", ref=ref)
+
+    assert payload["status"] == status, proc.stdout + proc.stderr
+    assert payload["finishDeltas"] == deltas
+    assert payload["midWorstMargin"] >= 0
+    assert payload["settleWorstMargin"] == 30 - deltas[0]
+
+
+@needs_python_imaging
+@pytest.mark.parametrize(
+    ("recording", "passage", "fraction"),
+    [("es18", 59, 0.30), ("es18", 59, 0.35), ("es17", 61, 0.30)],
+)
+def test_latka84_mild_repaint_from_passage_plus_10_is_declined(
+    tmp_path: Path, recording: str, passage: int, fraction: float
+) -> None:
+    # A 12-row repaint where the es22 +6 dip sits (passage + 10). It peaks
+    # at or below 0.37 of step, so the rejected rule read it provisional.
+    impl, marks = _fixture(recording, "impl")
+    start = passage + 10
+    impl[start : start + 12] -= fraction * _latka84_step(impl, marks[0])
+
+    proc, payload = _run_fixture(tmp_path, recording, impl=impl)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert payload["status"] == "declined"
+    impl_side = _sides(payload)["impl"]
+    assert impl_side["passageFrame"] == passage
+    assert impl_side["lateChangeEnd"] == start + 12
+    assert 0.25 < impl_side["lateWindowPeakOfStep"] <= 0.37
+
+
+def test_latka84_cap_and_rejected_rule_are_documented() -> None:
+    script = VIDEO_COMPARE.read_text(encoding="utf-8")
+    start = script.index("# Modified by IMSsensory (fork): latka 84")
+    comment = script[start : script.index("target_noise_arc_verdict() {", start)]
+    assert "floor(5 * max_delta / 3) = 30" in comment
+    assert "mild\n# late dip" in comment
+    assert "The latka 79 cost stays." in comment
+    assert "\nsettle_tolerance = (5 * max_delta) // 3\n" in script

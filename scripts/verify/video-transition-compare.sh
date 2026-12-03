@@ -236,7 +236,8 @@ target_mean_delta_window_min_ssim() {
   fi
   while IFS=$'\t' read -r window first last rows ref_png impl_png; do
     [[ -n "$ref_png" && -n "$impl_png" ]] || continue
-    ssim=$(ffmpeg -i "$ref_png" -i "$impl_png" -lavfi "ssim" -f null - \
+    # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+    ssim=$(ffmpeg -nostdin -i "$ref_png" -i "$impl_png" -lavfi "ssim" -f null - \
       < /dev/null 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "0")
     [[ -n "$ssim" ]] || ssim="0"
     count=$((count + 1))
@@ -1226,7 +1227,7 @@ hover_visible_target() {
   local receipt="${5:-}"
   local center target_x target_y selector_json measure_selector_json match_index measurement_match_index
   if [ -z "$target_rect" ]; then
-    agent-browser --session "$session" hover "$selector" 2>&1 | head -1
+    agent-browser --session "$session" hover "$selector" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     return
   fi
   if ! center=$(target_center_from_rect "$target_rect" "$VIEW_W" "$VIEW_H"); then
@@ -1423,7 +1424,7 @@ $(hover_timing_probe_js)
       return 'move-marked';
     })()" >/dev/null 2>&1 || true
   fi
-  agent-browser --session "$session" mouse move "$target_x" "$target_y" 2>&1 | head -1
+  agent-browser --session "$session" mouse move "$target_x" "$target_y" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   [ -n "$receipt" ] || return 0
   agent-browser --session "$session" eval "(async () => {
 $(hover_state_snapshot_js)
@@ -1554,7 +1555,7 @@ perform_action() {
       var el = document.querySelector('$selector');
       if (el) { el.click(); return 'clicked'; }
       return 'not found';
-    })()" 2>&1 | head -1
+    })()" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     sleep "$RECORD_DURATION"
   elif [[ "$action" == hover:* ]]; then
     # Hover motion arc. Moves agent-browser's real pointer to the same visible
@@ -1598,7 +1599,7 @@ perform_action() {
     hover_visible_target \
       "$session" "$selector" "$TARGET_MEASURE_SELECTOR" "$target_rect" "$action_receipt" || return 2
     sleep "$RECORD_DURATION"
-    agent-browser --session "$session" mouse move "$away_x" "$away_y" 2>&1 | head -1
+    agent-browser --session "$session" mouse move "$away_x" "$away_y" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     sleep "$RECORD_DURATION"
   elif [[ -f "$action" ]]; then
     # Custom script
@@ -1723,7 +1724,7 @@ _splash_mask_media() {
   [[ -z "$SPLASH_MASK_SELECTORS" ]] && return 0
   local js
   js="(() => { try { var id='__vmc_media_mask'; var s=document.getElementById(id); if(!s){ s=document.createElement('style'); s.id=id; (document.head||document.documentElement).appendChild(s); } s.textContent=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + " { visibility: hidden !important; }"))' "$SPLASH_MASK_SELECTORS"); return 'masked'; } catch (e) { return 'err:'+e; } })()"
-  agent-browser --session "$session" eval "$js" 2>/dev/null | head -1
+  agent-browser --session "$session" eval "$js" 2>/dev/null | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
 }
 
 # ── Scroll mode: position-aligned still comparison (no video) ──
@@ -2046,9 +2047,9 @@ print("1" if isinstance(v, dict) and v.get("range") else "0")' 2>/dev/null || ec
       echo "  ↻ $label positions already captured — resuming from manifest"
       return 0
     fi
-    agent-browser --session "$session" open "$url" 2>&1 | head -1
+    agent-browser --session "$session" open "$url" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     sleep "$PRE_ACTION_WAIT"
-    agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | head -1
+    agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     freeze_videos "$session" "$label"
     mask_dynamic_selectors "$session" "$label"
     settle_lazy_layout "$session" "$label"
@@ -2211,7 +2212,8 @@ PY
         REFCAL_F="$OUT_DIR/refcal-frames/$name"
         REF_F="$OUT_DIR/ref-frames/$name"
         if [[ ! -f "$REFCAL_F" ]]; then RECAL_FAIL=$((RECAL_FAIL + 1)); continue; fi
-        REFREF=$(ffmpeg -i "$REF_F" -i "$REFCAL_F" -lavfi "ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "1")
+        # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+        REFREF=$(ffmpeg -nostdin -i "$REF_F" -i "$REFCAL_F" -lavfi "ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "1")
         [[ -z "$REFREF" ]] && REFREF="1"
         if noise_floor_allows "$ssim" "$REFREF" "$SSIM_THRESHOLD"; then
           RECAL_NOTES="${RECAL_NOTES}| ${name} | ${ssim} | ✅ pass-by-noise-floor (refref=${REFREF}) |\n"
@@ -2413,21 +2415,21 @@ _splash_record() {
   local session="$1" url="$2" out_video="$3" side="$4"
   local attempt dur
   for attempt in 1 2 3; do
-    agent-browser --session "$session" open about:blank 2>&1 | head -1
-    agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | head -1
-    agent-browser --session "$session" record start "$out_video" 2>&1 | head -1
+    agent-browser --session "$session" open about:blank 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
+    agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
+    agent-browser --session "$session" record start "$out_video" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     sleep 0.2
-    agent-browser --session "$session" open "$url" 2>&1 | head -1
+    agent-browser --session "$session" open "$url" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     freeze_videos "$session" "$side" immediate
     _splash_mask_media "$session"
     if ! _wait_nav_anchor "$session"; then
       echo "  ⚠ $side never reached the navigation anchor — re-recording (attempt $attempt/3)"
-      agent-browser --session "$session" record stop 2>&1 | head -1
+      agent-browser --session "$session" record stop 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
       agent-browser --session "$session" close 2>/dev/null
       continue
     fi
     sleep "$RECORD_DURATION"
-    agent-browser --session "$session" record stop 2>&1 | head -1
+    agent-browser --session "$session" record stop 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
     dur=$(_recorded_duration "$out_video")
     if awk -v d="$dur" -v m="$RECORD_DURATION" 'BEGIN{exit !(d+0 >= m * 0.6)}'; then
       return 0
@@ -2456,10 +2458,10 @@ if [[ "$ACTION" == "splash" ]]; then
   # with duration-validated retry (_splash_record handles record start/stop).
   _splash_record "${SESSION}-orig" "$ORIG_URL" "$OUT_DIR/ref-video/raw.webm" ref || exit 2
 else
-  agent-browser --session "${SESSION}-orig" open "$ORIG_URL" 2>&1 | head -1
+  agent-browser --session "${SESSION}-orig" open "$ORIG_URL" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   sleep "$PRE_ACTION_WAIT"
-  agent-browser --session "${SESSION}-orig" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | head -1
-  agent-browser --session "${SESSION}-orig" record start "$OUT_DIR/ref-video/raw.webm" 2>&1 | head -1
+  agent-browser --session "${SESSION}-orig" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
+  agent-browser --session "${SESSION}-orig" record start "$OUT_DIR/ref-video/raw.webm" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   start_record_epoch "${SESSION}-orig"
   # record start creates a fresh browser context. Runtime mutations made
   # before it (video freeze, dynamic masks) are discarded by that context
@@ -2497,7 +2499,7 @@ else
     echo -e "${RED}UNMEASURABLE: reference selector action was not verified${NC}"
     exit 2
   fi
-  agent-browser --session "${SESSION}-orig" record stop 2>&1 | head -1
+  agent-browser --session "${SESSION}-orig" record stop 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
 fi
 
 agent-browser --session "${SESSION}-orig" close 2>/dev/null
@@ -2514,10 +2516,10 @@ if [[ "$ACTION" == "splash" ]]; then
   # size-mismatched). Duration-validated retry via _splash_record.
   _splash_record "${SESSION}-impl" "$IMPL_URL" "$OUT_DIR/impl-video/raw.webm" impl || exit 2
 else
-  agent-browser --session "${SESSION}-impl" open "$IMPL_URL" 2>&1 | head -1
+  agent-browser --session "${SESSION}-impl" open "$IMPL_URL" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   sleep "$PRE_ACTION_WAIT"
-  agent-browser --session "${SESSION}-impl" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | head -1
-  agent-browser --session "${SESSION}-impl" record start "$OUT_DIR/impl-video/raw.webm" 2>&1 | head -1
+  agent-browser --session "${SESSION}-impl" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
+  agent-browser --session "${SESSION}-impl" record start "$OUT_DIR/impl-video/raw.webm" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   start_record_epoch "${SESSION}-impl"
   freeze_videos "${SESSION}-impl" impl
   mask_dynamic_selectors "${SESSION}-impl" impl
@@ -2539,7 +2541,7 @@ else
     echo -e "${RED}UNMEASURABLE: implementation selector action was not verified${NC}"
     exit 2
   fi
-  agent-browser --session "${SESSION}-impl" record stop 2>&1 | head -1
+  agent-browser --session "${SESSION}-impl" record stop 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
 fi
 
 agent-browser --session "${SESSION}-impl" close 2>/dev/null
@@ -2606,7 +2608,8 @@ _selector_working_video() {
   # extraction below is the single place that resamples to $FPS; doing it here
   # as well inflated a 10fps selector recording to 60fps and encoded the same
   # duplicate frames twice.
-  if ! ffmpeg -y -ss "$trim_start" -i "$raw" -t "$RECORD_DURATION" \
+  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+  if ! ffmpeg -nostdin -y -ss "$trim_start" -i "$raw" -t "$RECORD_DURATION" \
       -an -c:v libvpx -b:v 1000k -deadline realtime -cpu-used 8 \
       "$working" 2> "$fflog"; then
     echo -e "${RED}UNMEASURABLE: selector ${side} working WebM trim failed${NC}"
@@ -2689,7 +2692,8 @@ _extract_frames() {
   elif [ "$side" = "impl" ] && [ -n "$TARGET_ROI_IMPL_FILTER" ]; then
     filter="$filter,$TARGET_ROI_IMPL_FILTER"
   fi
-  if ! ffmpeg -y -i "$video" -vf "$filter" "$frames_dir/f-%06d.png" 2> "$fflog"; then
+  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+  if ! ffmpeg -nostdin -y -i "$video" -vf "$filter" "$frames_dir/f-%06d.png" 2> "$fflog"; then
     echo -e "${RED}ERROR: ffmpeg frame extraction FAILED for $side recording${NC}"
     echo "  ffmpeg stderr (tail):"
     tail -5 "$fflog" | sed 's/^/    /'
@@ -3092,6 +3096,25 @@ PY
 # rows (42 frames at 0.83), which the mid passage does not see; es27 reads 26
 # there. The late window, its 0.80 anchor and its phase cliff are unchanged,
 # so the es22 +6 decline (latka 79 pinned cost) stays.
+# Modified by IMSsensory (fork): latka 84 - the settle cap is now
+# floor(5 * max_delta / 3) = 30 instead of 2 * max_delta = 36. Measured on
+# seven recordings of the same pair (es17, es18, es22, es23, es26, es27,
+# es29; es29 replayed es26's ref and es27's impl bit for bit, with its own
+# change points): worst settle delta 26 (es27 at 0.83), every other 10 or
+# less, so 30 keeps the latka 81 verdict margin >= 4 on all seven. The es18
+# ref held 0.19 of step below its settled level from f-061 passed cap 36 up
+# to 34 rows (36/2/10); at 30 it declines from 29 rows (30 rows: 32/2/10).
+# The hole is smaller, not closed: the same hold placed at passage + 2 on
+# each of the 14 real sides stays provisional up to 14..54 rows (cap 36:
+# 20..60 and more). es27's 26 sits on a 10fps plateau edge; one more sample
+# there (32) would decline. Measured and rejected (Codex runda 11): a mild
+# late dip rule that ignores a run starting at passage + 9 .. window start
+# with peak <= 0.37 of step. It reads the es22 +6 cost provisional and
+# declines every test negative, but it separates only the es22 dip (peak
+# 0.350) from the es18 40% repaint (0.404); a 35% repaint at passage + 10
+# reads 0.354..0.411 across the seven impl sides, and the rule passes 30%
+# repaints there on 8 of 14 sides and 35% on 2 of 14, all above LATE_GUARD,
+# which this rule declines (42 of 42). The latka 79 cost stays.
 target_noise_arc_verdict() {
   local ref_dir="$1" ref_first="$2" ref_last="$3"
   local impl_dir="$4" impl_first="$5" impl_last="$6"
@@ -3410,7 +3433,9 @@ accepted = ratio >= ratio_floor and finish_worst_margin >= 0
 # alone would decide is written as latka71Status.
 latka71_accepted = accepted
 mid_tolerance = max_delta // 2
-settle_tolerance = 2 * max_delta
+# Modified by IMSsensory (fork): latka 84 - settle cap 5/3 of max_delta
+# (30 at 18, was 36); see the verdict comment for the measurement.
+settle_tolerance = (5 * max_delta) // 3
 mid_deltas = [
     round(abs(ref[key] - impl[key]), 2) for key in ("midArcLevelLow", "midArc", "midArcLevelHigh")
 ]
@@ -4644,7 +4669,8 @@ PY
                 printf "%.6f", low / high
               }')
             # Same estimator as every other row in this comparison.
-            TARGET_MEAN_SSIM=$(ffmpeg -i "$TARGET_MEAN_REF_IMAGE" \
+            # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+            TARGET_MEAN_SSIM=$(ffmpeg -nostdin -i "$TARGET_MEAN_REF_IMAGE" \
               -i "$TARGET_MEAN_IMPL_IMAGE" -lavfi "ssim" -f null - 2>&1 \
               | grep -oE 'All:[0-9.]+' | cut -d: -f2 || echo "0")
             [[ -z "$TARGET_MEAN_SSIM" ]] && TARGET_MEAN_SSIM="0"

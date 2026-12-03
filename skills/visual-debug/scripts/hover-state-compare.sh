@@ -2113,11 +2113,16 @@ with open(result_path, "a") as r:
         r.write(f"## {sel} ({ttype}) [{vp_label}] — known-skip: {reason}\n")
 print("\n".join(kept))
 PY
-  while IFS=$'\t' read -r NAME TTYPE SELECTOR; do
+  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - the list is read on fd 3; a
+  # child that reads stdin (ffmpeg without -nostdin) ate the rest of it and
+  # the loop ended after the first target that reached frame extraction.
+  while IFS=$'\t' read -r -u 3 NAME TTYPE SELECTOR; do
     [ -z "$SELECTOR" ] && continue
     AFFECTED_SELECTOR="$(affected_selector_for_hover "$SELECTOR" 2>/dev/null || true)"
     RUN_COUNT=$((RUN_COUNT + 1))
-    printf '%s\n' "$SELECTOR" >> "$MEASURED_SEL_FILE"
+    # Modified by IMSsensory (fork): latka 83 (IMSsensory) - MEASURED_SEL_FILE gets the
+    # selector after the verdict, never for an unmeasurable target.
+    LATKA83_UNMEASURABLE_BEFORE=$UNMEASURABLE_COUNT
     SAFE_NAME="${NAME//[^A-Za-z0-9_-]/_}"
     TARGET_DIR="$VP_OUT_DIR/$SAFE_NAME"
     clear_attempt_evidence "$TARGET_DIR"
@@ -2131,15 +2136,16 @@ PY
     MEASURE_SESSION="$SESSION-hs${VP_SESSION_SUFFIX}-$RUN_COUNT"
     register_hover_session "$MEASURE_SESSION"
     MEASURE_STATUS=0
+    # Modified by IMSsensory (fork): latka 83 (IMSsensory) - compare stdin is /dev/null.
     if [ -n "$AFFECTED_SELECTOR" ]; then
       VIDEO_COMPARE_AFFECTED_SELECTOR="$AFFECTED_SELECTOR" \
         bash "$COMPARE" "$MEASURE_SESSION" "$ORIG_URL" "$IMPL_URL" \
         "$TARGET_DIR" "${HOVER_MODE_PREFIX}:$SELECTOR" \
-        >> "$RESULT" 2>&1 || MEASURE_STATUS=$?
+        < /dev/null >> "$RESULT" 2>&1 || MEASURE_STATUS=$?
     else
       bash "$COMPARE" "$MEASURE_SESSION" "$ORIG_URL" "$IMPL_URL" \
         "$TARGET_DIR" "${HOVER_MODE_PREFIX}:$SELECTOR" \
-        >> "$RESULT" 2>&1 || MEASURE_STATUS=$?
+        < /dev/null >> "$RESULT" 2>&1 || MEASURE_STATUS=$?
     fi
     MEASURE_CLEANUP_STATUS=0
     cleanup_hover_sessions "$MEASURE_SESSION" || MEASURE_CLEANUP_STATUS=$?
@@ -2163,15 +2169,16 @@ PY
         clear_attempt_evidence "$RETRY_DIR"
         echo "↻ $NAME retryable-unmeasurable [$VP_LABEL] — confirming once with a fresh session" >> "$RESULT"
         register_hover_session "$RETRY_SESSION"
+        # Modified by IMSsensory (fork): latka 83 (IMSsensory) - compare stdin is /dev/null.
         if [ -n "$AFFECTED_SELECTOR" ]; then
           VIDEO_COMPARE_AFFECTED_SELECTOR="$AFFECTED_SELECTOR" \
             bash "$COMPARE" "$RETRY_SESSION" "$ORIG_URL" "$IMPL_URL" \
             "$RETRY_DIR" "${HOVER_MODE_PREFIX}:$SELECTOR" \
-            >> "$RESULT" 2>&1 || RETRY_STATUS=$?
+            < /dev/null >> "$RESULT" 2>&1 || RETRY_STATUS=$?
         else
           bash "$COMPARE" "$RETRY_SESSION" "$ORIG_URL" "$IMPL_URL" \
             "$RETRY_DIR" "${HOVER_MODE_PREFIX}:$SELECTOR" \
-            >> "$RESULT" 2>&1 || RETRY_STATUS=$?
+            < /dev/null >> "$RESULT" 2>&1 || RETRY_STATUS=$?
         fi
         RETRY_CLEANUP_STATUS=0
         cleanup_hover_sessions "$RETRY_SESSION" || RETRY_CLEANUP_STATUS=$?
@@ -2250,8 +2257,12 @@ PY
         UNMEASURABLE_COUNT=$((UNMEASURABLE_COUNT + 1))
         ;;
     esac
+    # Modified by IMSsensory (fork): latka 83 (IMSsensory) - covered only with a verdict.
+    if [ "$UNMEASURABLE_COUNT" -eq "$LATKA83_UNMEASURABLE_BEFORE" ]; then
+      printf '%s\n' "$SELECTOR" >> "$MEASURED_SEL_FILE"
+    fi
     echo >> "$RESULT"
-  done < "$VP_TARGETS"
+  done 3< "$VP_TARGETS"
 done
 
 # Review-2 finding 2: the fallback probe runs when there are unmeasured

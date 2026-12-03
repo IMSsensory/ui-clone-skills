@@ -394,7 +394,10 @@ def test_hover_state_compare_stays_unmeasurable_after_one_retry(tmp_path: Path) 
     assert "unmeasurable-after-retry" in result
     assert "failed=0" in result
     assert "unmeasurable=1" in result
-    assert "fallback probe skipped" in result
+    # Modified by IMSsensory (fork): latka 83 (IMSsensory) - an unmeasurable target is
+    # not covered, so the fallback probe is not skipped on its account.
+    assert "fallback probe skipped" not in result
+    assert "per-entry fallback probe (measured runs: 1)" in proc.stdout
     target = ref / "transitions" / "hover-state" / "btn"
     retry = ref / "transitions" / "hover-state" / "btn-retry-1"
     assert (target / "failed.marker").is_file()
