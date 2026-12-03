@@ -3939,3 +3939,36 @@ def test_latka82_identical_failures_unchanged_inputs_still_no_progress(
     assert f"{cid}: NO_PROGRESS" in third, third
     assert "stale-by-gate" not in third and "↺" not in third, third
     assert _latka62_runs(ref) == 2
+
+
+# Modified by IMSsensory (fork): latka 85 (IMSsensory) tests. A producer that
+# exits 2 without touching its artifact: the stale-by-gate rerun happens once,
+# then the latka 62 path ends in NO_PROGRESS (before: a rerun on every run).
+def _latka85_drop_sidecars(ref: Path) -> None:
+    for sidecar in ref.glob(".checkhash__*"):
+        sidecar.unlink()
+    future = time.time() + 30
+    os.utime(ref / "transition-spec.json", (future, future))
+
+
+def _latka85_old_sidecar(ref: Path) -> None:
+    sidecars = list(ref.glob(".checkhash__*"))
+    assert len(sidecars) == 1, sidecars
+    sidecars[0].write_text("0" * 64, encoding="utf-8")
+
+
+@pytest.mark.parametrize("prepare", [_latka85_drop_sidecars, _latka85_old_sidecar])
+def test_latka85_stale_by_gate_rerun_is_spent_once(tmp_path: Path, prepare) -> None:
+    root, ref = _latka82_stale_setup(tmp_path)
+    cid = "capture-artifact-inventory"
+    for _ in range(2):
+        _latka62_run(root, ref)
+    assert json.loads(_latka62_receipt(ref, cid).read_text())["attempts"] == 2
+    prepare(ref)
+    (ref / "producer-mode").write_text("noart", encoding="utf-8")
+    outputs = [_latka62_run(root, ref) for _ in range(4)]
+    texts = [proc.stdout + proc.stderr for proc in outputs]
+    reruns = [f"↺ {cid}: stale-by-gate -> rerun" in text for text in texts]
+    assert reruns == [True, False, False, False], texts
+    assert [f"{cid}: NO_PROGRESS" in text for text in texts] == [False, False, True, True], texts
+    assert _latka62_runs(ref) == 4

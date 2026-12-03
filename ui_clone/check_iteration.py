@@ -223,6 +223,13 @@ def record_attempt(
     # Modified by IMSsensory (fork): latka 82 (IMSsensory) - transient too.
     if category in ("pass", "transient"):
         attempts = 0
+    # Modified by IMSsensory (fork): latka 85 (IMSsensory) - a spent
+    # stale-by-gate rerun stays spent while the guard fingerprint is unchanged.
+    spent = (
+        {_LATKA85_STALE_RERUN_KEY: fingerprint}
+        if fingerprint and old.get(_LATKA85_STALE_RERUN_KEY) == fingerprint
+        else {}
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
@@ -235,6 +242,7 @@ def record_attempt(
                 "status": "needs-diagnosis" if attempts >= 2 else category,
                 "canonical": False,
                 "action": "Inspect the artifact and fix the reported cause before retrying. After repairing an external browser/server condition, remove this check receipt to acknowledge a diagnostic reset.",
+                **spent,
             },
             indent=2,
         )
@@ -304,6 +312,38 @@ def _latka82_stale_by_gate(ref: Path, cid: str, impl: str, artifact_path: Path) 
         return True
 
 
+# Modified by IMSsensory (fork): latka 85 (IMSsensory) - the stale-by-gate
+# rerun is spent once per guard state. Latka 82 lifted NO_PROGRESS whenever
+# the gate called the row stale, assuming the rerun seeds a sidecar. A
+# producer that exits nonzero without a fresh status:fail artifact seeds
+# nothing (no sidecar, or the DISPATCH_INFLIGHT_INVALID sentinel), the gate
+# stays stale and every run reset the guard (proba-latka85: 5 reruns in 6
+# runs, 0 NO_PROGRESS). The receipt records the inputHash the rerun was
+# spent on; the guard pauses only when inputHash equals the current
+# fingerprint, so the same fingerprint gets no second rerun. A new
+# fingerprint or a removed receipt makes the rerun available again.
+_LATKA85_STALE_RERUN_KEY = "staleRerunInputHash"
+
+
+def _latka85_stale_rerun(ref: Path, cid: str, impl: str, artifact_path: Path) -> bool:
+    """Grant the stale-by-gate rerun at most once per receipt inputHash."""
+    receipt = _receipt(ref, cid)
+    rec = _read(receipt)
+    state = rec.get("inputHash")
+    if not receipt.is_file() or not isinstance(state, str) or not state:
+        return False
+    if rec.get(_LATKA85_STALE_RERUN_KEY) == state:
+        return False
+    if not _latka82_stale_by_gate(ref, cid, impl, artifact_path):
+        return False
+    rec[_LATKA85_STALE_RERUN_KEY] = state
+    try:
+        receipt.write_text(json.dumps(rec, indent=2) + "\n")
+    except OSError:
+        return False
+    return True
+
+
 def main(args: list[str]) -> int:
     command, ref_arg, *rest = args
     ref = Path(ref_arg)
@@ -368,7 +408,8 @@ def main(args: list[str]) -> int:
         print(note)
         return 0
     if command == "stale-by-gate" and len(rest) == 3:
-        return 0 if _latka82_stale_by_gate(ref, rest[0], rest[1], Path(rest[2])) else 1
+        # Modified by IMSsensory (fork): latka 85 (IMSsensory) - once per state.
+        return 0 if _latka85_stale_rerun(ref, rest[0], rest[1], Path(rest[2])) else 1
     cid, impl, script, ref_url, impl_url, *extra = rest
     try:
         inputs = compute_check_input_hash(impl, ref, cid)

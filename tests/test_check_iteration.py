@@ -688,3 +688,86 @@ def test_latka82_transient_reset_only_exact_rc0_receipt(
     rc_cli = check_iteration.main(["transient-reset", str(tmp_path), "impl-scope", str(artifact)])
     assert (rc_cli == 0) is cleared
     assert receipt.exists() is not cleared
+
+
+# Modified by IMSsensory (fork): latka 85 (IMSsensory) tests. The stale-by-gate
+# rerun is granted once per receipt inputHash; a sidecar the gate calls old
+# still gets that one rerun; a new fingerprint makes it available again.
+_LATKA85_CID = "capture-artifact-inventory"
+
+
+def _latka85_ref(tmp_path: Path, sidecar: str | None = None) -> tuple[Path, Path]:
+    import os
+    import time
+
+    from ui_clone import check_iteration
+    from ui_clone.check_inputs import sidecar_path
+
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    for name in ("regions.json", "section-map.json", "transition-spec.json",
+                 "hover-fallback.json"):
+        (ref / name).write_text("{}\n")
+    art = ref / f"{_LATKA85_CID}.json"
+    art.write_text('{"status": "fail"}\n')
+    old = time.time() - 600
+    os.utime(art, (old, old))
+    if sidecar is not None:
+        sidecar_path(ref, _LATKA85_CID).write_text(sidecar)
+    for _ in range(2):
+        check_iteration.record_attempt(ref, _LATKA85_CID, "fp1", {"status": "fail"}, 1, True)
+    assert check_iteration.should_pause(ref, _LATKA85_CID, "fp1")
+    return ref, art
+
+
+def _latka85_cli(ref: Path, art: Path) -> int:
+    from ui_clone import check_iteration
+
+    return check_iteration.main(["stale-by-gate", str(ref), _LATKA85_CID, "", str(art)])
+
+
+@pytest.mark.parametrize("sidecar", [None, "0" * 64, "DISPATCH_INFLIGHT_INVALID"])
+def test_latka85_stale_by_gate_granted_once_per_state(
+    tmp_path: Path, sidecar: str | None
+) -> None:
+    ref, art = _latka85_ref(tmp_path, sidecar)
+    assert [_latka85_cli(ref, art) for _ in range(3)] == [0, 1, 1]
+
+
+def test_latka85_spent_rerun_survives_same_fingerprint_and_resets_on_new(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from ui_clone import check_iteration
+
+    ref, art = _latka85_ref(tmp_path)
+    assert _latka85_cli(ref, art) == 0
+    receipt = check_iteration._receipt(ref, _LATKA85_CID)
+    assert json.loads(receipt.read_text())["staleRerunInputHash"] == "fp1"
+    # The rerun records a stale (not fresh) attempt: new signature, same state.
+    check_iteration.record_attempt(ref, _LATKA85_CID, "fp1", {"status": "fail"}, 2, False)
+    check_iteration.record_attempt(ref, _LATKA85_CID, "fp1", {"status": "fail"}, 2, False)
+    assert check_iteration.should_pause(ref, _LATKA85_CID, "fp1")
+    assert json.loads(receipt.read_text())["staleRerunInputHash"] == "fp1"
+    assert _latka85_cli(ref, art) == 1
+    for _ in range(2):
+        check_iteration.record_attempt(ref, _LATKA85_CID, "fp2", {"status": "fail"}, 2, False)
+    assert "staleRerunInputHash" not in json.loads(receipt.read_text())
+    assert _latka85_cli(ref, art) == 0
+
+
+def test_latka85_fresh_row_spends_nothing(tmp_path: Path) -> None:
+    import json
+    import os
+    import time
+
+    from ui_clone import check_iteration
+
+    ref, art = _latka85_ref(tmp_path)
+    future = time.time() + 600
+    os.utime(art, (future, future))
+    assert _latka85_cli(ref, art) == 1
+    receipt = check_iteration._receipt(ref, _LATKA85_CID)
+    assert "staleRerunInputHash" not in json.loads(receipt.read_text())
+    assert _latka85_cli(tmp_path / "no-receipt", art) == 1
