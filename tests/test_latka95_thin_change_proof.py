@@ -385,6 +385,8 @@ def test_vtc_patch_is_insert_only_and_every_added_line_is_fenced() -> None:
             if not line.startswith(("---", "+++", "@@"))]
     assert diff and all(line.startswith("+") for line in diff)
     stripped = re.sub(rf"^[ \t]*{re.escape(BEGIN)}\n.*?^[ \t]*{re.escape(END)}\n", "", post, flags=re.S | re.M)
+    # latka 95b (IMSsensory): later insert-only hunks carry their own fences.
+    stripped = _strip_later_fences(stripped, pre)
     assert stripped == pre
     assert post.count(BEGIN) == post.count(END) == 6
 
@@ -396,4 +398,17 @@ def test_other_comparator_files_are_untouched(rel: str) -> None:
     pre = _preimage(rel)
     if pre is None:
         pytest.skip("preimage revision not reachable")
-    assert (ROOT / rel).read_text(encoding="utf-8") == pre
+    # latka 95b (IMSsensory): a later fenced insert-only hunk is not a change by latka 95.
+    assert _strip_later_fences((ROOT / rel).read_text(encoding="utf-8"), pre) == pre
+
+
+def _strip_later_fences(text: str, pre: str) -> str:
+    """Drop fenced latka blocks absent from the preimage, except 95 (latka 95b, IMSsensory)."""
+    known = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", pre, flags=re.M))
+    known.add("95")
+
+    def drop(match: re.Match) -> str:
+        return match.group(0) if match.group(1) in known else ""
+
+    return re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n",
+                  drop, text, flags=re.S | re.M)
