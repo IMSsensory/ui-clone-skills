@@ -539,6 +539,12 @@ fi
 # Modified by IMSsensory (fork): latka 92 (IMSsensory) - the single-frame step
 # receipt is per run as well.
 rm -f "$OUT_DIR/target-single-frame-step.json" 2>/dev/null || true
+# >>> latka 94 (IMSsensory)
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - the pointer-unreachable
+# receipt and its geometry samples are per run as well.
+rm -f "$OUT_DIR/target-hover-pointer-unreachable.json" 2>/dev/null || true
+rm -rf "$OUT_DIR/pointer-geometry" 2>/dev/null || true
+# <<< latka 94
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -2948,6 +2954,232 @@ _splash_record() {
   return 1
 }
 
+# >>> latka 94 (IMSsensory)
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable targets.
+# es46 `.header__skip` (synth-hover-css): 1 rendered match per side, a 1x1 px
+# absolute link at (-1000, -1000) of the document that a `:hover, :focus` rule
+# moves to (0, 0). Selection found no visible match after scrollIntoView, the
+# sweep and the probe, and the run ended UNMEASURABLE twice. When the hover
+# index scan is enabled and one side's selection fails, both pages' document
+# geometry is measured; every rendered match outside the document on both
+# sides with the same count is pointer-unreachable (exit 5,
+# target-hover-pointer-unreachable.json, neither PASS nor measured); one side
+# only, or a different rendered count, is FAIL (exit 1); missing proof keeps the
+# caller's UNMEASURABLE exit. Geometry judged by lib/pointer_unreachable.py.
+POINTER_UNREACHABLE_HELPER="$VMC_SCRIPT_DIR/lib/pointer_unreachable.py"
+
+_latka94_geometry() {  # <session> <out>
+  local session="$1" out="$2" selector_json
+  selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_ROI_SELECTOR")
+  agent-browser --session "$session" eval "(async () => {
+    const selector = $selector_json;
+    const out = { schemaVersion: 1, selector: selector,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      matchCount: null, renderedIndexes: [], samples: [], error: null };
+    try {
+      const all = () => Array.from(document.querySelectorAll(selector));
+      const rendered = (el) => {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        if (typeof el.checkVisibility === 'function' &&
+            !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+          return false;
+        }
+        return style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          Number.parseFloat(style.opacity || '1') > 0 &&
+          style.pointerEvents !== 'none' &&
+          rect.width > 0 && rect.height > 0;
+      };
+      const pinned = (el) => {
+        for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+          const position = getComputedStyle(node).position;
+          if (position === 'fixed' || position === 'sticky') return true;
+        }
+        return false;
+      };
+      const meta = ['offset', 'computedOffset', 'easing', 'composite'];
+      const moving = /transform|translate|rotate|scale|left|top|right|bottom|inset|margin|offset|position|width|height|zoom/i;
+      const animated = (el) => {
+        for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+          const timeline = String(getComputedStyle(node).animationTimeline || 'auto');
+          if (timeline.split(',').some((part) => !['auto', 'none', ''].includes(part.trim()))) return true;
+          const running = typeof node.getAnimations === 'function' ? node.getAnimations() : [];
+          for (const anim of running) {
+            if (anim.playState === 'finished' || anim.playState === 'idle') continue;
+            let keys = null;
+            try {
+              keys = anim.effect && typeof anim.effect.getKeyframes === 'function'
+                ? anim.effect.getKeyframes().flatMap((frame) => Object.keys(frame)).filter((key) => !meta.includes(key))
+                : null;
+            } catch (error) {
+              keys = null;
+            }
+            if (anim.transitionProperty) keys = (keys || []).concat([anim.transitionProperty]);
+            if (!keys || keys.some((key) => moving.test(key))) return true;
+          }
+        }
+        return false;
+      };
+      const docSize = () => {
+        const root = document.documentElement;
+        const body = document.body;
+        return {
+          W: Math.max(root.scrollWidth, body ? body.scrollWidth : 0, root.clientWidth),
+          H: Math.max(root.scrollHeight, body ? body.scrollHeight : 0, root.clientHeight),
+          maxX: Math.max(0, root.scrollWidth - root.clientWidth),
+          maxY: Math.max(0, root.scrollHeight - root.clientHeight)
+        };
+      };
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const settle = async () => {
+        const started = performance.now();
+        let lastX = window.scrollX;
+        let lastY = window.scrollY;
+        let stable = 0;
+        while (stable < 4 && performance.now() - started < 3000) {
+          await wait(50);
+          if (Math.abs(window.scrollX - lastX) < 0.5 && Math.abs(window.scrollY - lastY) < 0.5) {
+            stable += 1;
+          } else {
+            stable = 0;
+            lastX = window.scrollX;
+            lastY = window.scrollY;
+          }
+        }
+        return stable >= 4;
+      };
+      const go = async (x, y) => {
+        window.scrollTo(x, y);
+        window.dispatchEvent(new Event('scroll'));
+        return settle();
+      };
+      const sample = async (label, x, y) => {
+        const settled = x === null ? await settle() : await go(x, y);
+        const size = docSize();
+        const current = all();
+        out.samples.push({
+          label: label,
+          requestedX: x,
+          requestedY: y,
+          targetX: x === null ? null : Math.min(Math.max(0, x), size.maxX),
+          targetY: y === null ? null : Math.min(Math.max(0, y), size.maxY),
+          scrollX: window.scrollX,
+          scrollY: window.scrollY,
+          settled: settled,
+          W: size.W,
+          H: size.H,
+          matchCount: current.length,
+          rects: out.renderedIndexes.map((index) => {
+            const el = current[index];
+            if (!el) return { index: index, rendered: false };
+            const rect = el.getBoundingClientRect();
+            return {
+              index: index,
+              rendered: rendered(el),
+              left: rect.left + window.scrollX,
+              top: rect.top + window.scrollY,
+              right: rect.right + window.scrollX,
+              bottom: rect.bottom + window.scrollY,
+              width: rect.width,
+              height: rect.height,
+              pinned: pinned(el),
+              animated: animated(el)
+            };
+          })
+        });
+      };
+      const matches = all();
+      out.matchCount = matches.length;
+      matches.forEach((el, index) => {
+        if (rendered(el)) out.renderedIndexes.push(index);
+      });
+      if (out.renderedIndexes.length) {
+        await go(0, 1e9);
+        await go(0, 0);
+        await sample('top', 0, 0);
+        for (const index of out.renderedIndexes) {
+          const el = all()[index];
+          if (el) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await sample('into-view-' + index, null, null);
+        }
+        const maxY = docSize().maxY;
+        const step = Math.max(400, Math.floor(window.innerHeight * 0.75));
+        for (let y = step, count = 0; y < maxY && count < 40; y += step, count += 1) {
+          await sample('sweep', 0, y);
+        }
+        for (const fraction of [0.25, 0.5, 0.75]) {
+          await sample('probe', 0, Math.round(maxY * fraction));
+        }
+        await sample('end-y', 0, 1e9);
+        await sample('end-x', 1e9, 0);
+        await sample('end-xy', 1e9, 1e9);
+        await sample('top-again', 0, 0);
+      }
+    } catch (error) {
+      out.error = String((error && error.message) || error);
+    }
+    return JSON.stringify(out);
+  })()" > "$out" 2> "$out.stderr"
+}
+
+_latka94_open_measure() {  # <session> <url> <side> <out>
+  _latka89_fresh_daemon "$1"
+  agent-browser --session "$1" open "$2" 2>&1 | sed -n 1p || true
+  sleep "$PRE_ACTION_WAIT"
+  agent-browser --session "$1" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p || true
+  freeze_videos "$1" "$3" || true
+  mask_dynamic_selectors "$1" "$3" || true
+  _latka94_geometry "$1" "$4" || true
+  agent-browser --session "$1" close >/dev/null 2>&1 || true
+}
+
+# Returns 0 when the caller keeps its UNMEASURABLE exit; otherwise exits 5 or 1.
+_latka94_resolve() {  # <failed side: ref|impl>
+  local failed="$1" dir receipt decision
+  [ "${VIDEO_COMPARE_HOVER_INDEX_SCAN:-0}" = "1" ] || return 0
+  case "$ACTION" in hover:*) ;; *) return 0 ;; esac
+  [ -n "${TARGET_ROI_SELECTOR:-}" ] && [ -f "$POINTER_UNREACHABLE_HELPER" ] || return 0
+  if [ "$failed" = ref ] && [ "$(python3 "$POINTER_UNREACHABLE_HELPER" reason "$TARGET_ROI_REF_RAW" 2>/dev/null || true)" != "no-rendered-match" ]; then
+    return 0
+  fi
+  dir="$OUT_DIR/pointer-geometry"
+  receipt="$OUT_DIR/target-hover-pointer-unreachable.json"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  echo "▸ Latka 94 pointer reachability ($failed selection failed): measuring document geometry on both sides"
+  if [ "$failed" = ref ]; then
+    _latka94_geometry "${SESSION}-orig" "$dir/ref.json" || true
+    _latka94_open_measure "${SESSION}-impl" "$IMPL_URL" impl "$dir/impl.json"
+  else
+    _latka94_open_measure "${SESSION}-orig" "$ORIG_URL" ref "$dir/ref.json"
+    _latka94_geometry "${SESSION}-impl" "$dir/impl.json" || true
+  fi
+  decision=$(python3 "$POINTER_UNREACHABLE_HELPER" decide \
+    "$dir/ref.json" "$dir/impl.json" "$failed" "$receipt" 2>/dev/null) || decision="unmeasurable helper-error"
+  case "$decision" in
+    pointer-unreachable)
+      agent-browser --session "${SESSION}-orig" close >/dev/null 2>&1 || true
+      agent-browser --session "${SESSION}-impl" close >/dev/null 2>&1 || true
+      echo "POINTER-UNREACHABLE: every rendered match lies outside the document on both sides; no pointer can hover it"
+      echo "  Selector: $TARGET_ROI_SELECTOR; see $receipt"
+      exit 5
+      ;;
+    fail)
+      agent-browser --session "${SESSION}-orig" close >/dev/null 2>&1 || true
+      agent-browser --session "${SESSION}-impl" close >/dev/null 2>&1 || true
+      echo -e "${RED}FAIL: hover target is pointer-unreachable on one side only, or the rendered counts differ${NC}"
+      echo "  See $receipt"
+      exit 1
+      ;;
+    *)
+      echo "  pointer reachability: no verdict ($decision); see $receipt"
+      return 0
+      ;;
+  esac
+}
+
+# <<< latka 94
 # Test hook (specific regression corrupted-frame fixture): skip the browser phases and
 # run extraction/compare against pre-seeded $OUT_DIR/{ref,impl}-video/raw.webm.
 if [[ "${UI_CLONE_VMC_SKIP_RECORD:-0}" == "1" ]]; then
@@ -2987,6 +3219,10 @@ else
     if ! capture_target_roi \
         "${SESSION}-orig" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_REF_RAW" \
         "${VIDEO_COMPARE_REF_MATCH_INDEX:-}"; then
+      # >>> latka 94 (IMSsensory)
+      # Modified by IMSsensory (fork): latka 94 (IMSsensory) - may exit 5 or 1.
+      _latka94_resolve ref
+      # <<< latka 94
       echo -e "${RED}UNMEASURABLE: reference hover target ROI capture failed${NC}"
       agent-browser --session "${SESSION}-orig" close 2>/dev/null
       exit 2
@@ -3046,6 +3282,10 @@ else
   if [ -n "$TARGET_ROI_SELECTOR" ]; then
     if ! capture_target_roi \
         "${SESSION}-impl" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_IMPL_RAW" "$TARGET_ROI_FORCED_MATCH_INDEX" "$TARGET_ROI_FORCED_SCROLL_Y" "$TARGET_ROI_FORCED_MEASUREMENT_INDEX"; then
+      # >>> latka 94 (IMSsensory)
+      # Modified by IMSsensory (fork): latka 94 (IMSsensory) - may exit 5 or 1.
+      _latka94_resolve impl
+      # <<< latka 94
       echo -e "${RED}UNMEASURABLE: implementation hover target ROI capture failed${NC}"
       agent-browser --session "${SESSION}-impl" close 2>/dev/null
       exit 2

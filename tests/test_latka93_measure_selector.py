@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -259,5 +260,9 @@ def test_only_the_block_is_added_to_the_preimage():
     if pre is None:
         pytest.skip("preimage revision not reachable")
     script = VTC.read_text(encoding="utf-8")
+    # Modified by IMSsensory (fork): latka 94 (IMSsensory) - later insert-only
+    # hunks are fenced by markers and removed before the byte comparison.
+    script = re.sub(r"^[ \t]*# >>> latka 94 \(IMSsensory\)\n.*?^[ \t]*# <<< latka 94\n", "",
+                    script, flags=re.S | re.M)
     block = _vtc_block()[len(ANCHOR):]
     assert script.replace(block, "", 1) == pre

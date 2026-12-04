@@ -2001,6 +2001,26 @@ latka91_record_inert() {  # <name> <attempt-dir> <label>
     UNMEASURABLE_COUNT=$((UNMEASURABLE_COUNT + 1))
   fi
 }
+# >>> latka 94 (IMSsensory)
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable counter.
+# Comparator exit 5 = every rendered match lies outside the document on both
+# sides with complete geometry proof (target-hover-pointer-unreachable.json),
+# so no pointer can hover it. Like inert-both it leaves the measured= count and
+# the success summary, is not UNMEASURABLE, and its selector counts as covered;
+# a run in which nothing was measured stays UNMEASURABLE (exit 2).
+POINTER_UNREACHABLE_COUNT=0
+LATKA94_HELPER="$(dirname "$COMPARE")/lib/pointer_unreachable.py"
+latka94_record_pointer_unreachable() {  # <name> <attempt-dir> <label>
+  if [ -f "$LATKA94_HELPER" ] \
+    && python3 "$LATKA94_HELPER" validate "$2/target-hover-pointer-unreachable.json" >/dev/null 2>&1; then
+    echo "◌ $1 $3 [$VP_LABEL] — every rendered match lies outside the document on both sides, no pointer can hover it; inspect $2/target-hover-pointer-unreachable.json" >> "$RESULT"
+    POINTER_UNREACHABLE_COUNT=$((POINTER_UNREACHABLE_COUNT + 1))
+  else
+    echo "⚠️ $1 unmeasurable [$VP_LABEL] — comparator reported pointer-unreachable without a valid target-hover-pointer-unreachable.json" >> "$RESULT"
+    UNMEASURABLE_COUNT=$((UNMEASURABLE_COUNT + 1))
+  fi
+}
+# <<< latka 94
 # Review-2 finding 2: per-entry coverage accounting. Every measured
 # target-run records its selector; the fallback probe afterwards covers
 # every PLANNED hover entry that got no measured run — one measured run
@@ -2190,6 +2210,12 @@ PY
         echo "❌ $NAME divergence [$VP_LABEL] — inspect $TARGET_DIR/diff-frames/; no capture retry allowed" >> "$RESULT"
         FAIL_COUNT=$((FAIL_COUNT + 1))
         ;;
+      # >>> latka 94 (IMSsensory)
+      5)
+        # Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable.
+        latka94_record_pointer_unreachable "$NAME" "$TARGET_DIR" pointer-unreachable
+        ;;
+      # <<< latka 94
       4)
         # Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both.
         latka91_record_inert "$NAME" "$TARGET_DIR" inert-both
@@ -2227,6 +2253,12 @@ PY
             echo "❌ $NAME divergence-after-retry [$VP_LABEL] — attempts: $TARGET_DIR and $RETRY_DIR" >> "$RESULT"
             FAIL_COUNT=$((FAIL_COUNT + 1))
             ;;
+          # >>> latka 94 (IMSsensory)
+          5)
+            # Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable on the retry.
+            latka94_record_pointer_unreachable "$NAME" "$RETRY_DIR" pointer-unreachable-after-retry
+            ;;
+          # <<< latka 94
           4)
             # Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both on the retry.
             latka91_record_inert "$NAME" "$RETRY_DIR" inert-both-after-retry
@@ -2304,6 +2336,10 @@ done
 unset VIDEO_COMPARE_HOVER_INDEX_SCAN
 # Modified by IMSsensory (fork): latka 91 (IMSsensory) - measured transitions exclude inert-both.
 MEASURED_RUN_COUNT=$((RUN_COUNT - INERT_BOTH_COUNT))
+# >>> latka 94 (IMSsensory)
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - and exclude pointer-unreachable.
+MEASURED_RUN_COUNT=$((MEASURED_RUN_COUNT - POINTER_UNREACHABLE_COUNT))
+# <<< latka 94
 
 # Review-2 finding 2: the fallback probe runs when there are unmeasured
 # planned hover entries. Entries covered by a measured run do not need a
@@ -2377,12 +2413,21 @@ fi
   if [ "$INERT_BOTH_COUNT" -gt 0 ]; then
     echo "# hover-inert-both: count=$INERT_BOTH_COUNT (not measured transitions, not unmeasurable)"
   fi
+  # >>> latka 94 (IMSsensory)
+  if [ "$POINTER_UNREACHABLE_COUNT" -gt 0 ]; then
+    echo "# hover-pointer-unreachable: count=$POINTER_UNREACHABLE_COUNT (not measured transitions, not unmeasurable)"
+  fi
+  # <<< latka 94
   if [ "$FALLBACK_FAILED" -eq 1 ]; then
     echo "❌ fallback probe FAILED for at least one unmeasured hoverable entry (hover-fallback.json)"
   elif [ "$FAIL_COUNT" -gt 0 ]; then
     echo "❌ $FAIL_COUNT/$MEASURED_RUN_COUNT hover target-run(s) diverged"
   elif [ "$UNMEASURABLE_COUNT" -gt 0 ]; then
     echo "⚠️ $UNMEASURABLE_COUNT/$MEASURED_RUN_COUNT hover target-run(s) unmeasurable"
+  # >>> latka 94 (IMSsensory)
+  elif [ "$POINTER_UNREACHABLE_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
+    echo "⚠️ 0 measured hover target-runs; $POINTER_UNREACHABLE_COUNT target(s) pointer-unreachable, $INERT_BOTH_COUNT inert-both"
+  # <<< latka 94
   elif [ "$INERT_BOTH_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
     echo "⚠️ 0 measured hover target-runs; all $INERT_BOTH_COUNT target(s) inert-both"
   else
@@ -2399,6 +2444,11 @@ if [ "$FALLBACK_FAILED" -eq 1 ] || [ "$FAIL_COUNT" -gt 0 ]; then
   exit 1
 elif [ "$UNMEASURABLE_COUNT" -gt 0 ]; then
   exit 2
+# >>> latka 94 (IMSsensory)
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable alone measured nothing.
+elif [ "$POINTER_UNREACHABLE_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
+  exit 2
+# <<< latka 94
 # Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both alone measured nothing.
 elif [ "$INERT_BOTH_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
   exit 2

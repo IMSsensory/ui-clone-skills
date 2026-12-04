@@ -394,6 +394,91 @@ def transition_compare_text_result(
     return True, f"transition compare: {passed} verified pass row(s) / 0 fail"
 
 
+# Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable targets.
+# hover-state-compare prints one terminal line per target whose every rendered
+# match lies outside the document on both sides, plus one count line. Neither
+# may lower measured= without proof: the count must equal the unique terminal
+# lines, and each line must name a receipt that the comparator's own helper
+# re-classifies from the raw geometry as pointer-unreachable on both sides.
+_POINTER_RECEIPT = "target-hover-pointer-unreachable.json"
+
+
+def _pointer_unreachable_helper() -> Any:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts" / "verify" / "lib" / "pointer_unreachable.py"
+    )
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "_latka94_pointer_unreachable", path
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def _pointer_unreachable_targets(
+    ref_dir: Path,
+    text: str,
+) -> tuple[str | None, set[tuple[str, str]]]:
+    count_lines = re.findall(
+        r"^# hover-pointer-unreachable:.*$", text, flags=re.MULTILINE
+    )
+    mentions = re.findall(
+        r"^◌\s+.+?\s+pointer-unreachable(?:-after-retry)?\s+\[",
+        text,
+        flags=re.MULTILINE,
+    )
+    if not count_lines and not mentions:
+        return None, set()
+    if len(count_lines) != 1:
+        return "expected exactly one pointer-unreachable count", set()
+    count = re.fullmatch(
+        r"# hover-pointer-unreachable: count=(\d+) "
+        r"\(not measured transitions, not unmeasurable\)\s*",
+        count_lines[0],
+    )
+    if count is None or int(count.group(1)) <= 0:
+        return "malformed pointer-unreachable count", set()
+    terminals = re.findall(
+        r"^◌\s+(.+?)\s+pointer-unreachable(?:-after-retry)?\s+"
+        r"\[([^\]\r\n]+)\]\s+—[^\r\n]*?;\s+inspect\s+"
+        r"([^\r\n]*?" + re.escape(_POINTER_RECEIPT) + r")\s*$",
+        text,
+        flags=re.MULTILINE,
+    )
+    targets = {(name, viewport) for name, viewport, _path in terminals}
+    expected = int(count.group(1))
+    if (
+        len(terminals) != len(mentions)
+        or len(terminals) != expected
+        or len(targets) != expected
+    ):
+        return (
+            "pointer-unreachable count disagrees with "
+            f"{len(targets)} unique terminal line(s)"
+        ), set()
+    helper = _pointer_unreachable_helper()
+    if helper is None:
+        return "pointer-unreachable receipt validator is unavailable", set()
+    for name, viewport, raw_path in terminals:
+        receipt = Path(raw_path)
+        if not receipt.is_absolute():
+            receipt = ref_dir / receipt
+        if receipt.name != _POINTER_RECEIPT or not helper.validate(str(receipt)):
+            return (
+                f"pointer-unreachable target {name!r} [{viewport}] lacks a "
+                "valid receipt"
+            ), set()
+    return None, targets
+
+
 def hover_state_partial_result(
     ref_dir: Path,
     text: str,
@@ -482,6 +567,20 @@ def hover_state_partial_result(
         return False, (
             "hover-state: one target has conflicting successful and "
             "unmeasurable verdicts"
+        )
+    # Modified by IMSsensory (fork): latka 94 (IMSsensory) - pointer-unreachable.
+    pointer_error, pointer_targets = _pointer_unreachable_targets(ref_dir, text)
+    if pointer_error is not None:
+        return False, f"hover-state: {pointer_error}"
+    if pointer_targets & (success_targets | unmeasurable_targets):
+        return False, (
+            "hover-state: one target has conflicting pointer-unreachable and "
+            "measured verdicts"
+        )
+    if pointer_targets and measured <= 0:
+        return False, (
+            f"hover-state: 0 measured target-run(s); {len(pointer_targets)} "
+            "pointer-unreachable target-run(s) are not a measurement"
         )
 
     # Modified by IMSsensory (fork): latka 61 (IMSsensory) - the section
