@@ -684,20 +684,49 @@ $(hover_state_snapshot_js)
     // forced-scroll-state-unavailable although the target renders at rest.
     // Walk to the bottom first so lazy images lay out the same way they did on
     // the reference sweep that produced the forced scrollY.
-    if (forcedScrollY !== null) {
+    // Modified by IMSsensory (fork): latka 90 (IMSsensory) - one lazy-image settle
+    // for BOTH sides. It used to run on the forced (impl) side only, so the
+    // reference chose its target on a half-loaded page. Measured es43/es44,
+    // .utility a: reference selection at scrollY 8062 = maxScrollY at docHeight
+    // 8962; the impl, fully loaded (docHeight 9169, maxScrollY 8269), was forced
+    // to 8062, the target lay 207 px below the viewport and the run ended
+    // forced-scroll-state-unavailable on 4 of 4 tries. Fully loaded, both pages
+    // have the same height. The receipt lands in the sidecar as lazySettle.
+    // Note: no double quote may appear in this blob (double-quoted shell string).
+    const lazySettleBudgetMs = 4000;
+    const settleLazyImages = async () => {
+      const scrollYBefore = window.scrollY;
+      const docHeightBefore = document.documentElement.scrollHeight;
       window.scrollTo({ left: window.scrollX, top: maxScrollY(), behavior: 'instant' });
       await settle();
       // Modified by IMSsensory (fork): wait for every image to finish, the same
       // wait settle_lazy_layout performs, before any candidate rect is read. A
       // footer whose images are still loading moves under the candidate list.
       const pendingImages = () => Array.from(document.images).filter((img) => !img.complete).length;
+      let eagerSwitched = 0;
       for (const img of Array.from(document.images)) {
-        if (img.loading === 'lazy') img.loading = 'eager';
+        if (img.loading === 'lazy') {
+          img.loading = 'eager';
+          eagerSwitched += 1;
+        }
       }
       const imagesStartedAt = performance.now();
-      while (pendingImages() > 0 && performance.now() - imagesStartedAt < 4000) {
+      while (pendingImages() > 0 && performance.now() - imagesStartedAt < lazySettleBudgetMs) {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
+      return {
+        scrollYBefore,
+        docHeightBefore,
+        docHeightAfter: document.documentElement.scrollHeight,
+        pendingAfter: pendingImages(),
+        waitedMs: Math.round(performance.now() - imagesStartedAt),
+        eagerSwitched,
+        budgetMs: lazySettleBudgetMs,
+        scrollYAfter: null
+      };
+    };
+    const lazySettle = await settleLazyImages();
+    if (forcedScrollY !== null) {
       const boundedForcedScrollY = Math.max(0, Math.min(maxScrollY(), forcedScrollY));
       // Modified by IMSsensory (fork): keep the author's two-argument scrollTo (the
       // repository test asserts that exact call) and make it instant by pinning
@@ -707,7 +736,19 @@ $(hover_state_snapshot_js)
       window.scrollTo(window.scrollX, boundedForcedScrollY);
       document.documentElement.style.scrollBehavior = forcedRootScrollBehavior;
       await settle();
+    } else {
+      // Modified by IMSsensory (fork): latka 90 (IMSsensory) - the unforced side
+      // returns to where it stood before the wait, so the selection below
+      // (current position, scrollIntoView, sweep, probes) starts as it did
+      // before this patch, only on a fully loaded page.
+      const restoreScrollY = Math.max(0, Math.min(maxScrollY(), lazySettle.scrollYBefore));
+      const restoreRootScrollBehavior = document.documentElement.style.scrollBehavior;
+      document.documentElement.style.scrollBehavior = 'auto';
+      window.scrollTo(window.scrollX, restoreScrollY);
+      document.documentElement.style.scrollBehavior = restoreRootScrollBehavior;
+      await settle();
     }
+    lazySettle.scrollYAfter = window.scrollY;
     const colorAlpha = (color) => {
       const match = String(color || '').match(/rgba?\\(([^)]+)\\)/i);
       if (!match) return 0;
@@ -956,7 +997,9 @@ $(hover_state_snapshot_js)
         reason: forcedScrollY !== null ? 'forced-scroll-state-unavailable' : unavailableReason,
         matchIndex: forcedMatchIndex,
         matchCount: matches.length,
-        measurementMatchCount: measurementMatches.length
+        measurementMatchCount: measurementMatches.length,
+        // Modified by IMSsensory (fork): latka 90 (IMSsensory) - lazy-settle receipt.
+        lazySettle
       });
     }
     const measurementEl = resolveMeasurementEl(el);
@@ -967,7 +1010,9 @@ $(hover_state_snapshot_js)
         found: false,
         reason: measurementEl ? 'no-visible-in-viewport-match' : 'no-affected-match',
         matchCount: matches.length,
-        measurementMatchCount: measurementMatches.length
+        measurementMatchCount: measurementMatches.length,
+        // Modified by IMSsensory (fork): latka 90 (IMSsensory) - lazy-settle receipt.
+        lazySettle
       });
     }
     return JSON.stringify({
@@ -979,6 +1024,8 @@ $(hover_state_snapshot_js)
       measurementMatchIndex: measurementMatches.indexOf(measurementEl),
       measurementMatchCount: measurementMatches.length,
       forcedMeasurementMatchIndex,
+      // Modified by IMSsensory (fork): latka 90 (IMSsensory) - lazy-settle receipt.
+      lazySettle,
       selection: {
         backdropComplexity: selected.complexity,
         scrollX: selected.scrollX,
@@ -1352,6 +1399,8 @@ $(hover_state_snapshot_js)
       measurementMatchIndex: measurementEl ? measurementMatches.indexOf(measurementEl) : -1,
       measurementMatchCount: measurementMatches.length,
       selection: previousTargetPayload.selection || null,
+      // Modified by IMSsensory (fork): latka 90 (IMSsensory) - keep the capture lazy-settle receipt.
+      lazySettle: previousTargetPayload.lazySettle || null,
       scrollState: {
         scrollX: window.scrollX,
         scrollY: window.scrollY,
