@@ -314,6 +314,10 @@ rm -f \
   "$OUT_DIR/impl-video/hover-action.raw.json" \
   "$OUT_DIR/ref-video/action-onset-seconds.txt" \
   "$OUT_DIR/impl-video/action-onset-seconds.txt" 2>/dev/null || true
+# Modified by IMSsensory (fork): latka 87 (IMSsensory) - the working-clip onset is per run;
+# a stale one must never map a fresh recording.
+rm -f "$OUT_DIR/ref-video/action-onset-working-seconds.txt" \
+  "$OUT_DIR/impl-video/action-onset-working-seconds.txt" 2>/dev/null || true
 rm -rf \
   "$OUT_DIR/ref-delta-frames" \
   "$OUT_DIR/impl-delta-frames" \
@@ -2573,6 +2577,42 @@ _video_md5() {
   python3 -c 'import hashlib,sys;print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null || echo "unreadable"
 }
 
+# Modified by IMSsensory (fork): latka 87 (IMSsensory) - selector working clip anchored on the
+# action onset. The onset (action-onset-seconds.txt) is seconds since the record
+# epoch taken right after `record start`, i.e. the raw.webm timeline, and it is
+# written during recording, before this trim. The old tail-only window
+# (raw_duration - RECORD_DURATION) began 412-481 ms AFTER the hover onset in 16
+# of 16 es38 recordings, so frame 1 was already the hovered state. hover: and
+# click: sleep exactly RECORD_DURATION after the onset, so the window is
+# [onset - lead, onset - lead + RECORD_DURATION], never later than the old tail.
+# Lead 1.0 s: under the 3 s PRE_ACTION_WAIT settle before the onset, 6x the
+# measured 167 ms onset-to-visible-change offset, 4.0 s left after the onset.
+# Output: trim_start<TAB>reason<TAB>onset on the working clip (empty = unmapped).
+SELECTOR_ONSET_LEAD_SECONDS="${SELECTOR_ONSET_LEAD_SECONDS:-1.0}"
+_latka87_selector_trim_plan() {
+  awk -v duration="$1" -v record="$2" -v onset="$3" -v lead="$4" -v action="$5" '
+    BEGIN {
+      num = "^[0-9]+([.][0-9]+)?$"
+      if (duration !~ num || record !~ num || lead !~ num || lead + 0 <= 0) exit 2
+      tail = duration - record
+      if (tail < 0) tail = 0
+      if (action !~ /^(hover|click):/) {
+        printf "%.6f\ttail-action-not-onset-anchored\t\n", tail
+        exit 0
+      }
+      if (onset !~ num || onset + 0 <= 0) {
+        printf "%.6f\ttail-onset-unavailable\t\n", tail
+        exit 0
+      }
+      start = onset - lead
+      reason = "onset-anchored-lead"
+      if (start <= 0) { start = 0; reason = "onset-anchored-clamped-to-raw-start" }
+      if (start >= tail) { start = tail; reason = "tail-onset-inside-tail" }
+      printf "%.6f\t%s\t%.6f\n", start, reason, onset - start
+    }
+  '
+}
+
 _selector_working_video() {
   local side="$1"
   local raw="$OUT_DIR/${side}-video/raw.webm"
@@ -2580,6 +2620,9 @@ _selector_working_video() {
   local receipt="$OUT_DIR/${side}-video/working-video.json"
   local fflog="$OUT_DIR/ffmpeg-trim-${side}.log"
   local raw_duration trim_start working_duration
+  # Modified by IMSsensory (fork): latka 87 (IMSsensory) - onset-anchored window state.
+  local onset_raw trim_plan trim_reason onset_working
+  local onset_working_file="$OUT_DIR/${side}-video/action-onset-working-seconds.txt"
 
   [ -n "$TARGET_ROI_SELECTOR" ] || { printf '%s\n' "$raw"; return 0; }
   if [[ "${UI_CLONE_VMC_SKIP_RECORD:-0}" == "1" ]]; then
@@ -2597,13 +2640,21 @@ _selector_working_video() {
   # the intended selector window. Preserve raw.webm for audit, but compare a
   # bounded working clip so ffmpeg extraction cannot spend minutes on orphaned
   # frames before retained-tail onset normalization.
-  trim_start=$(awk -v duration="$raw_duration" -v record="$RECORD_DURATION" '
-    BEGIN {
-      start = duration - record
-      if (start < 0) start = 0
-      printf "%.6f", start
-    }
-  ')
+  # Modified by IMSsensory (fork): latka 87 (IMSsensory) - the window must contain the action
+  # onset with SELECTOR_ONSET_LEAD_SECONDS of rest before it (was: last
+  # RECORD_DURATION seconds only, which started after the hover in es38).
+  rm -f "$onset_working_file" 2>/dev/null || true
+  onset_raw=$(cat "$OUT_DIR/${side}-video/action-onset-seconds.txt" 2>/dev/null || true)
+  if ! trim_plan=$(_latka87_selector_trim_plan "$raw_duration" "$RECORD_DURATION" \
+      "$onset_raw" "$SELECTOR_ONSET_LEAD_SECONDS" "$ACTION") || [ -z "$trim_plan" ]; then
+    echo -e "${RED}UNMEASURABLE: selector ${side} working window cannot be planned (lead ${SELECTOR_ONSET_LEAD_SECONDS})${NC}"
+    return 2
+  fi
+  IFS=$'\t' read -r trim_start trim_reason onset_working <<< "$trim_plan"
+  if [ -n "$onset_working" ]; then
+    printf '%s\n' "$onset_working" > "$onset_working_file"
+  fi
+  echo "  Selector ${side} working window: start ${trim_start}s of ${raw_duration}s (${trim_reason})" >&2
   # Keep the browser recording's native frame rate while trimming. The final
   # extraction below is the single place that resamples to $FPS; doing it here
   # as well inflated a 10fps selector recording to 60fps and encoded the same
@@ -2624,13 +2675,23 @@ _selector_working_video() {
     echo -e "${RED}UNMEASURABLE: selector ${side} working WebM duration is outside the bounded tail (${working_duration}s)${NC}"
     return 2
   fi
-  python3 - "$receipt" "$raw" "$working" "$raw_duration" "$trim_start" "$working_duration" "$RECORD_DURATION" "$FPS" <<'PY'
+  # Modified by IMSsensory (fork): latka 87 (IMSsensory) - receipt records why trim_start was chosen.
+  python3 - "$receipt" "$raw" "$working" "$raw_duration" "$trim_start" "$working_duration" "$RECORD_DURATION" "$FPS" \
+    "$trim_reason" "$onset_raw" "$onset_working" "$SELECTOR_ONSET_LEAD_SECONDS" <<'PY'
 import hashlib
 import json
 import sys
 from pathlib import Path
 
-receipt, raw, working, raw_duration, trim_start, working_duration, record_duration, fps = sys.argv[1:]
+# Modified by IMSsensory (fork): latka 87 (IMSsensory) - trim reason and onset fields.
+(receipt, raw, working, raw_duration, trim_start, working_duration, record_duration, fps,
+ trim_reason, onset_raw, onset_working, onset_lead) = sys.argv[1:]
+
+def opt_float(value: str):
+    try:
+        return float(value) if value.strip() else None
+    except ValueError:
+        return None
 
 def md5(path: str) -> str:
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
@@ -2644,6 +2705,11 @@ payload = {
     "workingMd5": md5(working),
     "rawDurationSeconds": float(raw_duration),
     "trimStartSeconds": float(trim_start),
+    # Modified by IMSsensory (fork): latka 87 (IMSsensory) - why this trim_start.
+    "trimStartReason": trim_reason,
+    "actionOnsetRawSeconds": opt_float(onset_raw),
+    "actionOnsetWorkingSeconds": opt_float(onset_working),
+    "onsetLeadSeconds": opt_float(onset_lead),
     "workingDurationSeconds": float(working_duration),
     "recordDurationSeconds": float(record_duration),
     "extractedFps": int(float(fps)),
@@ -3785,6 +3851,21 @@ if [ -n "$TARGET_ROI_SELECTOR" ]; then
   done
   REF_ACTION_ONSET_RAW_SECONDS="$REF_ACTION_ONSET_SECONDS"
   IMPL_ACTION_ONSET_RAW_SECONDS="$IMPL_ACTION_ONSET_SECONDS"
+  # Modified by IMSsensory (fork): latka 87 (IMSsensory) - the working clip no longer starts
+  # at raw_duration - RECORD_DURATION; map each raw onset onto it with the
+  # value _selector_working_video wrote (onset - trim_start). Both sides or none.
+  if [[ "${UI_CLONE_VMC_SKIP_RECORD:-0}" != "1" ]]; then
+    _l87_ref_onset=$(cat "$OUT_DIR/ref-video/action-onset-working-seconds.txt" 2>/dev/null || true)
+    _l87_impl_onset=$(cat "$OUT_DIR/impl-video/action-onset-working-seconds.txt" 2>/dev/null || true)
+    if [ -n "$_l87_ref_onset" ] && [ -n "$_l87_impl_onset" ]; then
+      REF_ACTION_ONSET_SECONDS="$_l87_ref_onset"
+      IMPL_ACTION_ONSET_SECONDS="$_l87_impl_onset"
+      echo "  Selector action onset on working clips: ref ${REF_ACTION_ONSET_SECONDS}s, impl ${IMPL_ACTION_ONSET_SECONDS}s"
+    elif [ -n "$_l87_ref_onset" ] || [ -n "$_l87_impl_onset" ]; then
+      echo -e "${RED}UNMEASURABLE: selector action onset is mapped onto only one working clip${NC}"
+      exit 2
+    fi
+  fi
   _normalize_selector_action_onset() {
     local seconds="$1"
     local frame_count="$2"
