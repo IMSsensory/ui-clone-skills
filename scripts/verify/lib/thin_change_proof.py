@@ -370,6 +370,94 @@ def validate(path: str) -> bool:
     )
 
 
+# >>> latka 95c (IMSsensory)
+# Modified by IMSsensory (fork): latka 95c (IMSsensory) - the thin change proof
+# also bounds WHERE each side's onset and settle sit, not only the arc length.
+# Codex round 21 (TC1): an implementation whose line appears 20 frames later
+# than the reference, with the same ramp, passed (arc 8 against 8, difference
+# 0), and the comparator's first-change alignment then removed the delay
+# (first-change offset delta is informational there, a load lead-in). Here
+# both sides are anchored at their own action timing floor (the action onset
+# frame each side's timing search starts from), so a lead-in does not count,
+# but a hover reaction that starts or settles later than the reference does.
+# Consultation contract (latka 95, way C, point 4): the time difference
+# ref/impl is at most VIDEO_COMPARE_ARC_DELTA frames. Rule: |impl onset -
+# impl floor - (ref onset - ref floor)| <= arc delta, and the same for settle;
+# more -> FAIL (never pass). The receipt gains positionDelta and validate()
+# re-derives it, so a pass receipt with a shifted onset or settle is rejected.
+_latka95_decide = decide
+_latka95_prove = prove
+_latka95_validate = validate
+
+
+def _latka95c_position(ref_timing: dict, ref_start: int, impl_timing: dict, impl_start: int,
+                       maximum: int) -> dict:
+    ref_onset = ref_timing["onset"] - ref_start
+    ref_settle = ref_timing["settle"] - ref_start
+    impl_onset = impl_timing["onset"] - impl_start
+    impl_settle = impl_timing["settle"] - impl_start
+    return {
+        "anchor": "action timing floor of each side",
+        "reference": {"onset": ref_onset, "settle": ref_settle},
+        "implementation": {"onset": impl_onset, "settle": impl_settle},
+        "onsetDifference": abs(impl_onset - ref_onset),
+        "settleDifference": abs(impl_settle - ref_settle),
+        "maximum": int(maximum),
+    }
+
+
+def decide(ref_dir: str, ref_start: int, impl_dir: str, impl_start: int, arc_delta: int) -> dict:
+    result = _latka95_decide(ref_dir, ref_start, impl_dir, impl_start, arc_delta)
+    if result["status"] != "pass":
+        return result
+    position = _latka95c_position(result["reference"]["timing"], ref_start,
+                                  result["implementation"]["timing"], impl_start, arc_delta)
+    result["positionDelta"] = position
+    if position["onsetDifference"] > arc_delta:
+        result.update(status="fail", reason="component onsets differ by %d frames from the action onset (>%d)"
+                      % (position["onsetDifference"], arc_delta))
+    elif position["settleDifference"] > arc_delta:
+        result.update(status="fail", reason="component settles differ by %d frames from the action onset (>%d)"
+                      % (position["settleDifference"], arc_delta))
+    return result
+
+
+def _latka95c_receipt_position(data: dict) -> dict | None:
+    ref, impl = data.get("reference"), data.get("implementation")
+    try:
+        return _latka95c_position(ref["timing"], int(ref["actionOnsetFrame"]), impl["timing"],
+                                  int(impl["actionOnsetFrame"]), int(data["thresholds"]["arcDelta"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def prove(ref_dir: str, ref_start: str, impl_dir: str, impl_start: str, arc_delta: str,
+          recorded: str, out_json: str) -> str:
+    line = _latka95_prove(ref_dir, ref_start, impl_dir, impl_start, arc_delta, recorded, out_json)
+    path = Path(out_json)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["positionDelta"] = _latka95c_receipt_position(data)
+    data["patch95c"] = "latka 95c (IMSsensory)"
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return line
+
+
+def validate(path: str) -> bool:
+    if not _latka95_validate(path):
+        return False
+    data = hover_index_scan._load(path)
+    if data.get("status") != "pass":
+        return True
+    position = _latka95c_receipt_position(data)
+    return (
+        position is not None
+        and data.get("positionDelta") == position
+        and position["onsetDifference"] <= position["maximum"]
+        and position["settleDifference"] <= position["maximum"]
+    )
+
+
+# <<< latka 95c
 def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__, file=sys.stderr)

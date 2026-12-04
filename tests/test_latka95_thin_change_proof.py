@@ -213,12 +213,40 @@ def test_arc_difference_edge(tmp_path: Path, ramp, verdict: str) -> None:
     assert (receipt["arcDelta"]["difference"] <= 18) == (verdict == "pass")
 
 
+# >>> latka 95c (IMSsensory)
+# Modified by IMSsensory (fork): latka 95c (IMSsensory) - this later definition
+# replaces the one above: ramp (18, 29) settles 20 frames after the reference
+# and fails the latka 95c settle check; starting the ramp 2 frames earlier
+# keeps the onsets together, so the arc edge (18 passes, 19 fails) is tested
+# on its own.
+@pytest.mark.parametrize("ramp, verdict", [((16, 29), "pass"), ((16, 30), "fail")])
+def test_arc_difference_edge(tmp_path: Path, ramp, verdict: str) -> None:
+    line, receipt = _decide(tmp_path, _sequence(LINE), _sequence(LINE, seed=9, ramp=ramp))
+    assert line.split()[0] == verdict, line
+    assert receipt["arcDelta"]["maximum"] == 18
+    assert (receipt["arcDelta"]["difference"] <= 18) == (verdict == "pass")
+    assert receipt["positionDelta"]["onsetDifference"] == 0
+
+
+# <<< latka 95c
 def test_onset_delay_alone_does_not_fail(tmp_path: Path) -> None:
     line, receipt = _decide(tmp_path, _sequence(LINE), _sequence(LINE, seed=10, ramp=(40, 8)))
     assert line.split()[0] == "pass", line
     assert receipt["arcDelta"]["difference"] == 0
 
 
+# >>> latka 95c (IMSsensory)
+# Modified by IMSsensory (fork): latka 95c (IMSsensory) - this later definition
+# replaces the one above: an onset 22 frames later than the reference (equal
+# arcs) is no longer a pass; the position check of latka 95c fails it.
+def test_onset_delay_alone_does_not_fail(tmp_path: Path) -> None:
+    line, receipt = _decide(tmp_path, _sequence(LINE), _sequence(LINE, seed=10, ramp=(40, 8)))
+    assert line == "fail component onsets differ by 22 frames from the action onset (>18)", line
+    assert receipt["arcDelta"]["difference"] == 0
+    assert receipt["positionDelta"]["onsetDifference"] == 22
+
+
+# <<< latka 95c
 def test_impl_that_never_settles_fails(tmp_path: Path) -> None:
     line, _ = _decide(tmp_path, _sequence(LINE), _sequence(LINE, seed=11, flicker=True))
     assert line == "fail implementation component has no onset or settle after the action onset"
