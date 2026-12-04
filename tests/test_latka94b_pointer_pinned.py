@@ -613,3 +613,45 @@ def _strip_later_fences_94c(text: str, pre: str) -> str:
 
     return re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n",
                   drop, text, flags=re.S | re.M)
+
+
+# >>> latka 94d (IMSsensory)
+# Modified by IMSsensory (fork): latka 94d (IMSsensory) - the insert-only test
+# above removes the whole 94b block before it compares with 0a674b8, so a change
+# inside the 94b block passed (review round 22 IO1, 2 of 2 in VTC and HSC). The
+# text of every 94b block is pinned here by SHA-256. Later fenced blocks absent
+# from the preimage, nested inside the 94b block too, are dropped first. The
+# hash is a constant because the latka 94b applier lives outside git (tmp/), so
+# a clean checkout cannot regenerate the block text from it.
+_LATKA94D_BLOCK_SHA256 = {
+    "scripts/verify/video-transition-compare.sh": (
+        "df925dc9708244823474334b3ca881a3e9b18aef738394187320c9482de3e22b",
+    ),
+    "skills/visual-debug/scripts/hover-state-compare.sh": (
+        "5b71ad195177b8fdd060e0a50324f0e123044551d5ecde36a70270c72605b36c",
+    ),
+}
+
+
+def _latka94d_own_blocks(text: str, pre: str) -> list[str]:
+    known = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", pre, flags=re.M))
+    known.add("94b")
+    found = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", text, flags=re.M))
+    for ident in sorted(found - known):
+        text = re.sub(rf"^[ \t]*# >>> latka {ident} \(IMSsensory\)\n.*?^[ \t]*# <<< latka {ident}\n",
+                      "", text, flags=re.S | re.M)
+    return re.findall(rf"^[ \t]*{re.escape(BEGIN)}\n.*?^[ \t]*{re.escape(END)}\n", text, flags=re.S | re.M)
+
+
+@pytest.mark.parametrize("path", [VTC, HSC])
+def test_latka94d_own_block_text_is_pinned(path: Path) -> None:
+    import hashlib
+
+    rel = str(path.relative_to(ROOT))
+    pre = _preimage(rel)
+    if pre is None:
+        pytest.skip("preimage revision not reachable")
+    blocks = _latka94d_own_blocks(path.read_text(encoding="utf-8"), pre)
+    digests = tuple(hashlib.sha256(block.encode("utf-8")).hexdigest() for block in blocks)
+    assert digests == _LATKA94D_BLOCK_SHA256[rel]
+# <<< latka 94d
