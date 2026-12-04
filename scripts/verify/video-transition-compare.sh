@@ -545,6 +545,11 @@ rm -f "$OUT_DIR/target-single-frame-step.json" 2>/dev/null || true
 rm -f "$OUT_DIR/target-hover-pointer-unreachable.json" 2>/dev/null || true
 rm -rf "$OUT_DIR/pointer-geometry" 2>/dev/null || true
 # <<< latka 94
+# >>> latka 95 (IMSsensory)
+# Modified by IMSsensory (fork): latka 95 (IMSsensory) - the thin change proof
+# receipt is per run as well.
+rm -f "$OUT_DIR/target-thin-change-proof.json" 2>/dev/null || true
+# <<< latka 95
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -2019,6 +2024,68 @@ _latka91_resolve() {  # <trigger>
   esac
 }
 
+# >>> latka 95 (IMSsensory)
+# Modified by IMSsensory (fork): latka 95 (IMSsensory) - thin hover change proof.
+# Live probe of latka 93 (.button--text): the hover shows a ::before line of
+# 199 x 1 px at y=32 of the 224 x 42 ROI. The timing frames drop the 12 px
+# padding (y=12..29), so 300 of 300 reference timing frames were black, the
+# reference had 0 change points and the run stopped at the author rule,
+# although the latka 91 scan saw the recorded match change with full pointer
+# proof. Codex consultation, way C: an image proof on the FULL ROI on both
+# sides, judged by lib/thin_change_proof.py (component >= 8 px, core >= 64 of
+# 255; geometry and energy must match; timing from the component energy,
+# 10 % onset, 5 frames >= 95 % settle, arcs within VIDEO_COMPARE_ARC_DELTA).
+# Runs only after the author rule's index scan returned without a verdict and
+# only when the scan re-derives "changes the recorded match". Returns 0 when
+# proven (first/last change rewritten from the component energy; the run
+# continues to the usual arc verdict and SSIM), 1 when the caller keeps its
+# UNMEASURABLE exit; exits 1 on FAIL (receipt target-thin-change-proof.json).
+THIN_CHANGE_PROOF_HELPER="$VMC_SCRIPT_DIR/lib/thin_change_proof.py"
+L95_PROVEN=0
+_latka95_thin_change_proof() {
+  local recorded result kind ref_onset ref_settle impl_onset impl_settle receipt
+  receipt="$OUT_DIR/target-thin-change-proof.json"
+  rm -f "$receipt" 2>/dev/null || true
+  _latka91_index_scan_eligible || return 1
+  [[ "$ACTION" == hover:* ]] || return 1
+  [ -f "$THIN_CHANGE_PROOF_HELPER" ] || return 1
+  [ "${REF_TIMING_SEARCH_START:-1}" -gt 1 ] || return 1
+  [ "${IMPL_TIMING_SEARCH_START:-1}" -gt 1 ] || return 1
+  recorded="$(target_match_index_from_rect "$TARGET_ROI_REF_RAW" 2>/dev/null || true)"
+  python3 "$THIN_CHANGE_PROOF_HELPER" gate "$OUT_DIR/target-hover-index-scan.json" "$recorded" || return 1
+  echo "▸ Latka 95 thin change proof: full-ROI image proof on both sides"
+  result=$(python3 "$THIN_CHANGE_PROOF_HELPER" prove \
+      "$OUT_DIR/ref-frames" "$REF_TIMING_SEARCH_START" \
+      "$OUT_DIR/impl-frames" "$IMPL_TIMING_SEARCH_START" \
+      "${VIDEO_COMPARE_ARC_DELTA:-18}" "$recorded" "$receipt") \
+    || result="unmeasurable thin change helper failed"
+  read -r kind ref_onset ref_settle impl_onset impl_settle <<< "$result"
+  case "$kind" in
+    pass)
+      if ! python3 "$THIN_CHANGE_PROOF_HELPER" validate "$receipt"; then
+        echo "  thin change proof: receipt does not validate; see $receipt"
+        return 1
+      fi
+      printf '%s\n' "$ref_onset" > "$OUT_DIR/ref-frames/.first-change"
+      printf '%s\n' "$ref_settle" > "$OUT_DIR/ref-frames/.last-change"
+      printf '%s\n' "$impl_onset" > "$OUT_DIR/impl-frames/.first-change"
+      printf '%s\n' "$impl_settle" > "$OUT_DIR/impl-frames/.last-change"
+      echo "  thin change proven: ref f-${ref_onset}..f-${ref_settle}, impl f-${impl_onset}..f-${impl_settle} (component energy); arc verdict and SSIM follow"
+      return 0
+      ;;
+    fail)
+      echo -e "${RED}FAIL: thin hover change: ${result#fail }${NC}"
+      echo "  Selector: $TARGET_ROI_SELECTOR; see $receipt"
+      exit 1
+      ;;
+    *)
+      echo "  thin change proof: no proof (${result#unmeasurable }); see $receipt"
+      return 1
+      ;;
+  esac
+}
+
+# <<< latka 95
 prepare_target_roi_filters() {
   [ -n "$TARGET_ROI_SELECTOR" ] || return 0
   if [ ! -f "$ROI_HELPER" ]; then
@@ -4938,10 +5005,20 @@ if [ -n "$TARGET_ROI_SELECTOR" ]; then
     # VIDEO_COMPARE_HOVER_INDEX_SCAN=1: probe the other rendered matches before
     # giving up (re-run, inert-both or FAIL exit here; no verdict falls through).
     _latka91_resolve author-rule
+    # >>> latka 95 (IMSsensory)
+    # Modified by IMSsensory (fork): latka 95 (IMSsensory) - the thin change proof
+    # runs after the index scan; a proven run skips the exit below, FAIL exits 1.
+    if _latka95_thin_change_proof; then
+      L95_PROVEN=1
+    else
+    # <<< latka 95
     echo -e "${RED}UNMEASURABLE: reference selector interaction produced no visible target-local change${NC}"
     echo "  Selector: $TARGET_ROI_SELECTOR"
     echo "  Re-run after confirming the browser hover/click state reaches the recorder."
     exit 2
+    # >>> latka 95 (IMSsensory)
+    fi
+    # <<< latka 95
   fi
 fi
 
@@ -4957,6 +5034,12 @@ fi
 # still fails. Floor: the latka 58 per-side MIN_STEP, 2.0 of 255.
 # Modified by IMSsensory (fork): latka 91 (IMSsensory) - the rm of
 # target-hover-quiet.json moved above the author rule.
+# >>> latka 95 (IMSsensory)
+# Modified by IMSsensory (fork): latka 95 (IMSsensory) - a proven thin change
+# skips the latka 88 quiet rule: it reads the padding-cropped ROI, where the
+# proven line lies outside by construction (.button--text, y=32).
+if [ "$L95_PROVEN" != "1" ]; then
+# <<< latka 95
 if [ -n "$TARGET_ROI_SELECTOR" ] && [[ "$ACTION" == hover:* ]] \
     && [ "$REF_TIMING_SEARCH_START" -gt 1 ] && [ "$IMPL_TIMING_SEARCH_START" -gt 1 ]; then
   if L88_QUIET=$(_latka88_hover_quiet \
@@ -4981,6 +5064,9 @@ if [ -n "$TARGET_ROI_SELECTOR" ] && [[ "$ACTION" == hover:* ]] \
     echo "  Hover step (latka 88): not measured; strict comparison kept"
   fi
 fi
+# >>> latka 95 (IMSsensory)
+fi
+# <<< latka 95
 
 if [ -n "$TARGET_ROI_SELECTOR" ]; then
   if ! python3 - \
