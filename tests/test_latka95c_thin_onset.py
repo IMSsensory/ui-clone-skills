@@ -261,4 +261,5 @@ def test_comparator_files_are_untouched(rel: str) -> None:
     pre = _preimage(rel)
     if pre is None:
         pytest.skip("preimage revision not reachable")
-    assert (ROOT / rel).read_text(encoding="utf-8") == pre
+    # latka 95d (IMSsensory): a later fenced insert-only hunk is not a change by latka 95c.
+    assert _strip_later_fences((ROOT / rel).read_text(encoding="utf-8"), pre) == pre
