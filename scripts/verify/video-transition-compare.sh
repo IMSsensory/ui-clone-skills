@@ -1183,6 +1183,7 @@ while isinstance(value, str):
 print(json.dumps({
     "selection": value.get("selection"),
     "scrollState": value.get("scrollState"),
+    "lazySettle": value.get("lazySettle"),  # Modified by IMSsensory (fork): latka 90b (IMSsensory) - carry the latka 90 receipt through the restore rewrite
 }))
 PY
   )
