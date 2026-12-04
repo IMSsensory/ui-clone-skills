@@ -262,7 +262,8 @@ def test_only_the_block_is_added_to_the_preimage():
     script = VTC.read_text(encoding="utf-8")
     # Modified by IMSsensory (fork): latka 94 (IMSsensory) - later insert-only
     # hunks are fenced by markers and removed before the byte comparison.
-    script = re.sub(r"^[ \t]*# >>> latka 94 \(IMSsensory\)\n.*?^[ \t]*# <<< latka 94\n", "",
+    # latka 87d (IMSsensory): any later fenced latka hunk, not only 94.
+    script = re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n", "",
                     script, flags=re.S | re.M)
     block = _vtc_block()[len(ANCHOR):]
     assert script.replace(block, "", 1) == pre

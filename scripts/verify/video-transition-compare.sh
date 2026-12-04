@@ -3207,9 +3207,14 @@ else
   # Modified by IMSsensory (fork): latka 87c (IMSsensory) - agent-browser 0.45.0
   # `record start` keeps the page context (measured: window state, DOM and
   # performance.timeOrigin survive). The epoch is still set AFTER it returns,
-  # Measured epoch error against raw.webm PTS 0 (5 runs): after return 0-28 ms,
-  # before it 27-65 ms; after is closer in 3 of 5 runs, the ranges overlap in
-  # 2 of 5. latka 87d (IMSsensory): wording corrected after review round 20.
+  # because that lands within one 30 fps frame of raw.webm PTS 0 (5 of 5 runs),
+  # while an epoch set before it would lead PTS 0 by about two frames.
+  # >>> latka 87d (IMSsensory)
+  # Modified by IMSsensory (fork): latka 87d (IMSsensory) - correction of the two
+  # lines above after review round 20: measured epoch error against raw.webm
+  # PTS 0 (5 runs) is 0-28 ms after return and 27-65 ms before it; after is
+  # closer in 3 of 5 runs, the ranges overlap in 2 of 5.
+  # <<< latka 87d
   # Freeze and masks run after recording starts so the video shows them applied.
   freeze_videos "${SESSION}-orig" ref
   mask_dynamic_selectors "${SESSION}-orig" ref

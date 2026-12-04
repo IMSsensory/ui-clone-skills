@@ -574,6 +574,8 @@ def test_patch_is_insert_only_and_every_added_line_is_fenced(path: Path) -> None
             if not line.startswith(("---", "+++", "@@"))]
     assert diff and all(line.startswith("+") for line in diff), [l for l in diff if l.startswith("-")]
     stripped = re.sub(rf"^[ \t]*{re.escape(BEGIN)}\n.*?^[ \t]*{re.escape(END)}\n", "", post, flags=re.S | re.M)
+    # latka 87d (IMSsensory): later insert-only hunks carry their own fences.
+    stripped = re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n", "", stripped, flags=re.S | re.M)
     assert stripped == pre
 
 
