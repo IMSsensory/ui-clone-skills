@@ -449,6 +449,39 @@
     MIN_INITIAL_COVERAGE_RATIO: MIN_INITIAL_COVERAGE_RATIO,
   };
 
+  // >>> latka 100 (IMSsensory)
+  // paintsSelf (fork patch 11) missed what the capture-states paint predicate
+  // (fork 78ed9e4, latka 98) counts: painting pseudo-elements, outline and SVG
+  // graphics. A splash drawn only by ::before/::after was dropped as paintless.
+  // Rebinding keeps the patch 11 rules and only adds reasons to paint.
+  var latka100BasePaintsSelf = paintsSelf;
+  var LATKA100_PAINTING_TAGS = ["PICTURE", "OBJECT", "EMBED", "PATH", "CIRCLE", "ELLIPSE",
+    "LINE", "POLYGON", "POLYLINE", "RECT", "TEXT", "TSPAN", "TEXTPATH", "USE", "IMAGE",
+    "FOREIGNOBJECT"];
+  function latka100PseudoPaints(el, which) {
+    var ps = null;
+    try { ps = getComputedStyle(el, which); } catch (e) { return true; }
+    if (!ps) return false;
+    var content = String(ps.content || "").trim().toLowerCase();
+    if (!content || content === "none" || content === "normal") return false;
+    if (colorPaints(ps.backgroundColor)) return true;
+    if (ps.backgroundImage && ps.backgroundImage !== "none") return true;
+    if (ps.boxShadow && ps.boxShadow !== "none") return true;
+    var bw = parseFloat(ps.borderTopWidth || "0") + parseFloat(ps.borderBottomWidth || "0") +
+      parseFloat(ps.borderLeftWidth || "0") + parseFloat(ps.borderRightWidth || "0");
+    if (bw > 0 && colorPaints(ps.borderTopColor)) return true;
+    return content !== '""' && content !== "''";
+  }
+  paintsSelf = function (el, style) {
+    if (latka100BasePaintsSelf(el, style)) return true;
+    if (!style) return false;
+    if (parseFloat(style.outlineWidth || "0") > 0 && String(style.outlineStyle || "none") !== "none") return true;
+    if (LATKA100_PAINTING_TAGS.indexOf(String(el.tagName || "").toUpperCase()) >= 0) return true;
+    return latka100PseudoPaints(el, "::before") || latka100PseudoPaints(el, "::after");
+  };
+  api.paintsSelfForTest = function (el, style) { return paintsSelf(el, style); };
+  // <<< latka 100
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }
