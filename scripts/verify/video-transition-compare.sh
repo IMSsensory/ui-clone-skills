@@ -3488,6 +3488,15 @@ else
   agent-browser --session "${SESSION}-orig" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   agent-browser --session "${SESSION}-orig" record start "$OUT_DIR/ref-video/raw.webm" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   start_record_epoch "${SESSION}-orig"
+  # >>> latka 87e (IMSsensory)
+  # Modified by IMSsensory (fork): latka 87e (IMSsensory) - review round 21 SR1:
+  # two statements of the latka 87c comment below are WITHDRAWN and kept only
+  # as history; they are not current claims: "within one 30 fps frame of
+  # raw.webm PTS 0 (5 of 5 runs)" and "an epoch set before it would lead
+  # PTS 0 by about two frames". The only authoritative measurement is the
+  # latka 87d block: 0-28 ms after return, 27-65 ms before it, after closer
+  # in 3 of 5 runs, the ranges overlap in 2 of 5.
+  # <<< latka 87e
   # Modified by IMSsensory (fork): latka 87c (IMSsensory) - agent-browser 0.45.0
   # `record start` keeps the page context (measured: window state, DOM and
   # performance.timeOrigin survive). The epoch is still set AFTER it returns,
