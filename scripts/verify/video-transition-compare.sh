@@ -309,7 +309,9 @@ LATKA89_REAL_FFMPEG="$(command -v ffmpeg 2>/dev/null || true)"
 LATKA89_GOP_STATE="enabled"
 LATKA89_GOP_REASON=""
 # A record-gop.json left by an earlier run in this OUT_DIR must not describe this one.
-rm -f "$OUT_DIR/ref-video/record-gop.json" "$OUT_DIR/impl-video/record-gop.json" \n  "$OUT_DIR/refcal-video/record-gop.json" 2>/dev/null || true
+# Modified by IMSsensory (fork): latka 89b (IMSsensory) - real line continuation; a literal backslash-n passed an extra argument "n" to rm.
+rm -f "$OUT_DIR/ref-video/record-gop.json" "$OUT_DIR/impl-video/record-gop.json" \
+  "$OUT_DIR/refcal-video/record-gop.json" 2>/dev/null || true
 if [ "${UI_CLONE_RECORD_GOP_WRAPPER:-1}" = "0" ]; then
   LATKA89_GOP_STATE="disabled"; LATKA89_GOP_REASON="UI_CLONE_RECORD_GOP_WRAPPER=0"
 elif [ -z "$LATKA89_REAL_FFMPEG" ]; then
