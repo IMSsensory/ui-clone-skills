@@ -468,6 +468,29 @@ case "$ACTION" in
   hover-and-out:*) TARGET_ROI_SELECTOR="${ACTION#hover-and-out:}" ;;
 esac
 TARGET_MEASURE_SELECTOR="${VIDEO_COMPARE_AFFECTED_SELECTOR:-$TARGET_ROI_SELECTOR}"
+# Modified by IMSsensory (fork): latka 93 (IMSsensory) - the measurement selector
+# is queried with document.querySelectorAll(), which matches 0 elements for a
+# selector ending in a pseudo-element. es46 `.button--text`: affected selector
+# `.button--text::before` (from `.button--text:hover::before`), reference
+# matchCount 3, measurementMatchCount 0, UNMEASURABLE. The trailing
+# pseudo-element of each comma part is removed here, once, so every DOM query
+# below measures the host (the ROI padding and the latka 91 ::before/::after
+# style probe stay as they are). The original selector stays in the
+# hover-state-compare report; target-measure-selector.json keeps
+# {original, normalized, strippedPseudo}. Pseudo-classes are kept.
+MEASURE_SELECTOR_HELPER="$VMC_SCRIPT_DIR/lib/measure_selector.py"
+rm -f "$OUT_DIR/target-measure-selector.json" 2>/dev/null || true
+if [ -n "$TARGET_MEASURE_SELECTOR" ] && [ -f "$MEASURE_SELECTOR_HELPER" ]; then
+  L93_STATUS=0
+  L93_NORMALIZED=$(python3 "$MEASURE_SELECTOR_HELPER" "$TARGET_MEASURE_SELECTOR" \
+    "$OUT_DIR/target-measure-selector.json") || L93_STATUS=$?
+  if [ "$L93_STATUS" -eq 0 ] && [ -n "$L93_NORMALIZED" ]; then
+    echo "  Measurement selector: $TARGET_MEASURE_SELECTOR -> $L93_NORMALIZED (pseudo-element host)"
+    TARGET_MEASURE_SELECTOR="$L93_NORMALIZED"
+  elif [ "$L93_STATUS" -eq 1 ]; then
+    echo "  Measurement selector kept as is (see $OUT_DIR/target-measure-selector.json)"
+  fi
+fi
 TARGET_ROI_FORCED_MATCH_INDEX=""
 TARGET_ROI_FORCED_SCROLL_Y=""
 TARGET_ROI_FORCED_MEASUREMENT_INDEX=""
