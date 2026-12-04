@@ -3247,6 +3247,223 @@ _latka94_resolve() {  # <failed side: ref|impl>
 }
 
 # <<< latka 94
+# >>> latka 94b (IMSsensory)
+# Modified by IMSsensory (fork): latka 94b (IMSsensory) - viewport frame for pinned matches.
+# The live es46 run of latka 94 ended "no verdict (reference-fixed-or-sticky)":
+# `.header__skip` sits in a pinned header, its viewport rect stayed
+# (-1000,-1000)-(-999,-999) in 21 of 21 samples while the document rect moved
+# with the scroll. Second Codex consultation, way B (joint with the operator):
+# a match that is fixed/sticky (self or ancestor) is judged in the viewport
+# frame. These redefinitions replace the latka 94 functions above (bash keeps
+# the last definition; the call sites are unchanged): geometry schema 2 adds
+# the raw getBoundingClientRect() as `viewportRect` per rect and
+# innerWidth/innerHeight per sample next to the document fields, and the
+# verdict messages no longer say "outside the document" only.
+_latka94_geometry() {  # <session> <out>
+  local session="$1" out="$2" selector_json
+  selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_ROI_SELECTOR")
+  agent-browser --session "$session" eval "(async () => {
+    const selector = $selector_json;
+    const out = { schemaVersion: 2, selector: selector,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      matchCount: null, renderedIndexes: [], samples: [], error: null };
+    try {
+      const all = () => Array.from(document.querySelectorAll(selector));
+      const rendered = (el) => {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        if (typeof el.checkVisibility === 'function' &&
+            !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+          return false;
+        }
+        return style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          Number.parseFloat(style.opacity || '1') > 0 &&
+          style.pointerEvents !== 'none' &&
+          rect.width > 0 && rect.height > 0;
+      };
+      const pinned = (el) => {
+        for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+          const position = getComputedStyle(node).position;
+          if (position === 'fixed' || position === 'sticky') return true;
+        }
+        return false;
+      };
+      const meta = ['offset', 'computedOffset', 'easing', 'composite'];
+      const moving = /transform|translate|rotate|scale|left|top|right|bottom|inset|margin|offset|position|width|height|zoom/i;
+      const animated = (el) => {
+        for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+          const timeline = String(getComputedStyle(node).animationTimeline || 'auto');
+          if (timeline.split(',').some((part) => !['auto', 'none', ''].includes(part.trim()))) return true;
+          const running = typeof node.getAnimations === 'function' ? node.getAnimations() : [];
+          for (const anim of running) {
+            if (anim.playState === 'finished' || anim.playState === 'idle') continue;
+            let keys = null;
+            try {
+              keys = anim.effect && typeof anim.effect.getKeyframes === 'function'
+                ? anim.effect.getKeyframes().flatMap((frame) => Object.keys(frame)).filter((key) => !meta.includes(key))
+                : null;
+            } catch (error) {
+              keys = null;
+            }
+            if (anim.transitionProperty) keys = (keys || []).concat([anim.transitionProperty]);
+            if (!keys || keys.some((key) => moving.test(key))) return true;
+          }
+        }
+        return false;
+      };
+      const docSize = () => {
+        const root = document.documentElement;
+        const body = document.body;
+        return {
+          W: Math.max(root.scrollWidth, body ? body.scrollWidth : 0, root.clientWidth),
+          H: Math.max(root.scrollHeight, body ? body.scrollHeight : 0, root.clientHeight),
+          maxX: Math.max(0, root.scrollWidth - root.clientWidth),
+          maxY: Math.max(0, root.scrollHeight - root.clientHeight)
+        };
+      };
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const settle = async () => {
+        const started = performance.now();
+        let lastX = window.scrollX;
+        let lastY = window.scrollY;
+        let stable = 0;
+        while (stable < 4 && performance.now() - started < 3000) {
+          await wait(50);
+          if (Math.abs(window.scrollX - lastX) < 0.5 && Math.abs(window.scrollY - lastY) < 0.5) {
+            stable += 1;
+          } else {
+            stable = 0;
+            lastX = window.scrollX;
+            lastY = window.scrollY;
+          }
+        }
+        return stable >= 4;
+      };
+      const go = async (x, y) => {
+        window.scrollTo(x, y);
+        window.dispatchEvent(new Event('scroll'));
+        return settle();
+      };
+      const sample = async (label, x, y) => {
+        const settled = x === null ? await settle() : await go(x, y);
+        const size = docSize();
+        const current = all();
+        const sx = window.scrollX;
+        const sy = window.scrollY;
+        out.samples.push({
+          label: label,
+          requestedX: x,
+          requestedY: y,
+          targetX: x === null ? null : Math.min(Math.max(0, x), size.maxX),
+          targetY: y === null ? null : Math.min(Math.max(0, y), size.maxY),
+          scrollX: sx,
+          scrollY: sy,
+          settled: settled,
+          W: size.W,
+          H: size.H,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          matchCount: current.length,
+          rects: out.renderedIndexes.map((index) => {
+            const el = current[index];
+            if (!el) return { index: index, rendered: false };
+            const rect = el.getBoundingClientRect();
+            return {
+              index: index,
+              rendered: rendered(el),
+              left: rect.left + sx,
+              top: rect.top + sy,
+              right: rect.right + sx,
+              bottom: rect.bottom + sy,
+              width: rect.width,
+              height: rect.height,
+              viewportRect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+              pinned: pinned(el),
+              animated: animated(el)
+            };
+          })
+        });
+      };
+      const matches = all();
+      out.matchCount = matches.length;
+      matches.forEach((el, index) => {
+        if (rendered(el)) out.renderedIndexes.push(index);
+      });
+      if (out.renderedIndexes.length) {
+        await go(0, 1e9);
+        await go(0, 0);
+        await sample('top', 0, 0);
+        for (const index of out.renderedIndexes) {
+          const el = all()[index];
+          if (el) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await sample('into-view-' + index, null, null);
+        }
+        const maxY = docSize().maxY;
+        const step = Math.max(400, Math.floor(window.innerHeight * 0.75));
+        for (let y = step, count = 0; y < maxY && count < 40; y += step, count += 1) {
+          await sample('sweep', 0, y);
+        }
+        for (const fraction of [0.25, 0.5, 0.75]) {
+          await sample('probe', 0, Math.round(maxY * fraction));
+        }
+        await sample('end-y', 0, 1e9);
+        await sample('end-x', 1e9, 0);
+        await sample('end-xy', 1e9, 1e9);
+        await sample('top-again', 0, 0);
+      }
+    } catch (error) {
+      out.error = String((error && error.message) || error);
+    }
+    return JSON.stringify(out);
+  })()" > "$out" 2> "$out.stderr"
+}
+
+# Returns 0 when the caller keeps its UNMEASURABLE exit; otherwise exits 5 or 1.
+_latka94_resolve() {  # <failed side: ref|impl>
+  local failed="$1" dir receipt decision
+  [ "${VIDEO_COMPARE_HOVER_INDEX_SCAN:-0}" = "1" ] || return 0
+  case "$ACTION" in hover:*) ;; *) return 0 ;; esac
+  [ -n "${TARGET_ROI_SELECTOR:-}" ] && [ -f "$POINTER_UNREACHABLE_HELPER" ] || return 0
+  if [ "$failed" = ref ] && [ "$(python3 "$POINTER_UNREACHABLE_HELPER" reason "$TARGET_ROI_REF_RAW" 2>/dev/null || true)" != "no-rendered-match" ]; then
+    return 0
+  fi
+  dir="$OUT_DIR/pointer-geometry"
+  receipt="$OUT_DIR/target-hover-pointer-unreachable.json"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  echo "▸ Latka 94b pointer reachability ($failed selection failed): measuring document and viewport geometry on both sides"
+  if [ "$failed" = ref ]; then
+    _latka94_geometry "${SESSION}-orig" "$dir/ref.json" || true
+    _latka94_open_measure "${SESSION}-impl" "$IMPL_URL" impl "$dir/impl.json"
+  else
+    _latka94_open_measure "${SESSION}-orig" "$ORIG_URL" ref "$dir/ref.json"
+    _latka94_geometry "${SESSION}-impl" "$dir/impl.json" || true
+  fi
+  decision=$(python3 "$POINTER_UNREACHABLE_HELPER" decide \
+    "$dir/ref.json" "$dir/impl.json" "$failed" "$receipt" 2>/dev/null) || decision="unmeasurable helper-error"
+  case "$decision" in
+    pointer-unreachable)
+      agent-browser --session "${SESSION}-orig" close >/dev/null 2>&1 || true
+      agent-browser --session "${SESSION}-impl" close >/dev/null 2>&1 || true
+      echo "POINTER-UNREACHABLE: every rendered match is out of pointer reach on both sides (outside the document, or fixed/sticky outside the viewport at every scroll position); no pointer can hover it"
+      echo "  Selector: $TARGET_ROI_SELECTOR; see $receipt"
+      exit 5
+      ;;
+    fail)
+      agent-browser --session "${SESSION}-orig" close >/dev/null 2>&1 || true
+      agent-browser --session "${SESSION}-impl" close >/dev/null 2>&1 || true
+      echo -e "${RED}FAIL: hover target is pointer-unreachable on one side only, or the rendered counts differ${NC}"
+      echo "  See $receipt"
+      exit 1
+      ;;
+    *)
+      echo "  pointer reachability: no verdict ($decision); see $receipt"
+      return 0
+      ;;
+  esac
+}
+# <<< latka 94b
 # Test hook (specific regression corrupted-frame fixture): skip the browser phases and
 # run extraction/compare against pre-seeded $OUT_DIR/{ref,impl}-video/raw.webm.
 if [[ "${UI_CLONE_VMC_SKIP_RECORD:-0}" == "1" ]]; then

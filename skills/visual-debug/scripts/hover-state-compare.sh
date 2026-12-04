@@ -2021,6 +2021,24 @@ latka94_record_pointer_unreachable() {  # <name> <attempt-dir> <label>
   fi
 }
 # <<< latka 94
+# >>> latka 94b (IMSsensory)
+# Modified by IMSsensory (fork): latka 94b (IMSsensory) - frame-neutral wording.
+# Exit 5 now also covers fixed/sticky matches judged in the viewport frame
+# (target-hover-pointer-unreachable.json names the frame per element), so the
+# terminal line no longer says "outside the document" only. Same shape, same
+# validation, same counters as the latka 94 definition above, which this
+# redefinition replaces.
+latka94_record_pointer_unreachable() {  # <name> <attempt-dir> <label>
+  if [ -f "$LATKA94_HELPER" ] \
+    && python3 "$LATKA94_HELPER" validate "$2/target-hover-pointer-unreachable.json" >/dev/null 2>&1; then
+    echo "◌ $1 $3 [$VP_LABEL] — every rendered match is out of pointer reach on both sides (document or pinned viewport frame), no pointer can hover it; inspect $2/target-hover-pointer-unreachable.json" >> "$RESULT"
+    POINTER_UNREACHABLE_COUNT=$((POINTER_UNREACHABLE_COUNT + 1))
+  else
+    echo "⚠️ $1 unmeasurable [$VP_LABEL] — comparator reported pointer-unreachable without a valid target-hover-pointer-unreachable.json" >> "$RESULT"
+    UNMEASURABLE_COUNT=$((UNMEASURABLE_COUNT + 1))
+  fi
+}
+# <<< latka 94b
 # Review-2 finding 2: per-entry coverage accounting. Every measured
 # target-run records its selector; the fallback probe afterwards covers
 # every PLANNED hover entry that got no measured run — one measured run
