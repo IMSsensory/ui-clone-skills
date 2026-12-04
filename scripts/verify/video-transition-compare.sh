@@ -2467,9 +2467,12 @@ else
   agent-browser --session "${SESSION}-orig" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   agent-browser --session "${SESSION}-orig" record start "$OUT_DIR/ref-video/raw.webm" 2>&1 | sed -n 1p  # Modified by IMSsensory (fork): latka 83 (IMSsensory) - no SIGPIPE 141 under pipefail
   start_record_epoch "${SESSION}-orig"
-  # record start creates a fresh browser context. Runtime mutations made
-  # before it (video freeze, dynamic masks) are discarded by that context
-  # swap, so apply them only after recording has started.
+  # Modified by IMSsensory (fork): latka 87c (IMSsensory) - agent-browser 0.45.0
+  # `record start` keeps the page context (measured: window state, DOM and
+  # performance.timeOrigin survive). The epoch is still set AFTER it returns,
+  # because that lands within one 30 fps frame of raw.webm PTS 0 (5 of 5 runs),
+  # while an epoch set before it would lead PTS 0 by about two frames.
+  # Freeze and masks run after recording starts so the video shows them applied.
   freeze_videos "${SESSION}-orig" ref
   mask_dynamic_selectors "${SESSION}-orig" ref
   if [ -n "$TARGET_ROI_SELECTOR" ]; then
