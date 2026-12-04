@@ -598,4 +598,18 @@ def test_patch_is_insert_only_and_every_added_line_is_fenced(path: Path) -> None
             if not line.startswith(("---", "+++", "@@"))]
     assert diff and all(line.startswith("+") for line in diff), [l for l in diff if l.startswith("-")]
     stripped = re.sub(rf"^[ \t]*{re.escape(BEGIN)}\n.*?^[ \t]*{re.escape(END)}\n", "", post, flags=re.S | re.M)
+    # latka 94c (IMSsensory): later insert-only hunks carry their own fences.
+    stripped = _strip_later_fences_94c(stripped, pre)
     assert stripped == pre
+
+
+def _strip_later_fences_94c(text: str, pre: str) -> str:
+    """Drop fenced latka blocks absent from the preimage, except 94b (latka 94c, IMSsensory)."""
+    known = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", pre, flags=re.M))
+    known.add("94b")
+
+    def drop(match: re.Match) -> str:
+        return match.group(0) if match.group(1) in known else ""
+
+    return re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n",
+                  drop, text, flags=re.S | re.M)
