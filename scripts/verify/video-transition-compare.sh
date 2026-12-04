@@ -46,7 +46,12 @@ ORIG_URL="${2:?}"
 IMPL_URL="${3:?}"
 OUT_DIR="${4:?}"
 ACTION="${5:?}"
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - the hover index scan
+# re-runs this script with the reference match forced; it needs the original argv.
+LATKA91_ARGV=("$@")
 VMC_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - path of this script for the re-run.
+LATKA91_SELF="$VMC_SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 ROI_HELPER="$VMC_SCRIPT_DIR/lib/video_compare_roi.py"
 CAPTURE_RETRY_HELPER="$VMC_SCRIPT_DIR/lib/selector_capture_retry.py"
 HOVER_ACTION_RECEIPT_HELPER="$VMC_SCRIPT_DIR/lib/hover_action_receipt.py"
@@ -492,6 +497,12 @@ rm -f \
   "$OUT_DIR/diff-frames/target-mean-delta-stats.tsv" 2>/dev/null || true
 # Modified by IMSsensory (fork): latka 64 - the per-window carriers as well.
 rm -rf "$OUT_DIR/diff-frames/target-mean-delta-windows" 2>/dev/null || true
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - index-scan receipts are per
+# attempt. The re-run started by the scan keeps the receipt its parent just wrote.
+if [ -z "${VIDEO_COMPARE_LATKA91_RERUN:-}" ]; then
+  rm -f "$OUT_DIR/target-hover-index-scan.json" "$OUT_DIR/target-hover-inert.json" 2>/dev/null || true
+  rm -rf "$OUT_DIR/hover-index-scan" 2>/dev/null || true
+fi
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -1718,6 +1729,253 @@ $(hover_timing_probe_js)
   return 0
 }
 
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - hover index scan.
+# es43/es44: .footer__menu a (40 matches) and .menu-primary ...>ul>li (6 matches)
+# ended at the author rule (reference selector interaction produced no visible
+# target-local change) with 0 of 14 watchedStyle keys changed on match 0 on both
+# sides and complete pointer receipts in 8 of 8 tries. Only match 0 was ever
+# probed, so the rule spoke for 1 of 40 and 1 of 6 matches. When the caller sets
+# VIDEO_COMPARE_HOVER_INDEX_SCAN=1 (hover-state-compare does so for
+# synth-hover-css targets) such a run probes every rendered reference match with
+# the real pointer (hovered, elementFromPoint, pointer event, stable RAF) and
+# compares watchedStyle plus own, ::before and ::after styles of the action and
+# the measured element. The first reference match that changes is re-recorded
+# with that index forced on both sides (exit status of the re-run). A reference
+# that changes on 0 of N sends the impl through the same probe: 0 of N on both
+# sides with complete proof is inert-both (exit 4, target-hover-inert.json,
+# neither a transition PASS nor UNMEASURABLE); an impl change is FAIL (exit 1);
+# any missing proof keeps UNMEASURABLE (exit 2). A run whose recorded reference
+# match moves never reaches this code.
+HOVER_INDEX_SCAN_HELPER="$VMC_SCRIPT_DIR/lib/hover_index_scan.py"
+LATKA91_HOVER_SETTLE="${VIDEO_COMPARE_HOVER_SCAN_SETTLE:-0.6}"
+
+_latka91_state_js() {
+  cat <<'JS'
+    const latka91Keys = ['color', 'backgroundColor', 'backgroundImage', 'borderTopColor',
+      'borderRightColor', 'borderBottomColor', 'borderLeftColor', 'outlineColor',
+      'outlineStyle', 'opacity', 'transform', 'filter', 'boxShadow', 'textDecorationLine',
+      'textDecorationColor', 'fontWeight', 'letterSpacing', 'width', 'height',
+      'visibility', 'content'];
+    const latka91Style = (el, pseudo) => {
+      const style = getComputedStyle(el, pseudo || null);
+      const out = {};
+      for (const key of latka91Keys) {
+        out[key] = style[key] === undefined || style[key] === null ? null : String(style[key]);
+      }
+      return out;
+    };
+    const latka91Node = (el) => el ? {
+      self: latka91Style(el, null),
+      before: latka91Style(el, '::before'),
+      after: latka91Style(el, '::after')
+    } : null;
+JS
+}
+
+_latka91_rendered_indexes() {  # <session> <out>
+  local session="$1" out="$2"
+  local selector_json measure_selector_json
+  selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_ROI_SELECTOR")
+  measure_selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_MEASURE_SELECTOR")
+  agent-browser --session "$session" eval "(() => {
+    const actionSelector = $selector_json;
+    const measureSelector = $measure_selector_json || actionSelector;
+    const matches = Array.from(document.querySelectorAll(actionSelector));
+    const measurementMatches = Array.from(document.querySelectorAll(measureSelector));
+    const visible = (el, pointer) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      if (typeof el.checkVisibility === 'function' &&
+          !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+        return false;
+      }
+      return style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        Number.parseFloat(style.opacity || '1') > 0 &&
+        (!pointer || style.pointerEvents !== 'none') &&
+        rect.width > 0 && rect.height > 0;
+    };
+    const rendered = [];
+    matches.forEach((el, index) => {
+      if (!visible(el, true)) return;
+      const measured = measureSelector === actionSelector
+        ? el
+        : measurementMatches.find((candidate) =>
+          (candidate === el || el.contains(candidate)) && visible(candidate, false));
+      if (measured) rendered.push(index);
+    });
+    return JSON.stringify({
+      matchCount: matches.length,
+      measurementMatchCount: measurementMatches.length,
+      rendered
+    });
+  })()" > "$out" 2> "$out.stderr"
+}
+
+_latka91_state_snapshot() {  # <session> <target-rect> <out>
+  local session="$1" rect="$2" out="$3"
+  local selector_json measure_selector_json match_index measurement_match_index
+  selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_ROI_SELECTOR")
+  measure_selector_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$TARGET_MEASURE_SELECTOR")
+  if ! read -r match_index measurement_match_index < <(python3 - "$rect" <<'PY'
+import json
+import sys
+
+value = json.loads(open(sys.argv[1], encoding="utf-8").read().strip())
+while isinstance(value, str):
+    value = json.loads(value)
+match_index = value.get("matchIndex")
+if not isinstance(match_index, int) or isinstance(match_index, bool) or match_index < 0:
+    raise SystemExit(1)
+measurement_match_index = value.get("measurementMatchIndex")
+if not isinstance(measurement_match_index, int) or isinstance(measurement_match_index, bool):
+    measurement_match_index = -1
+print(match_index, measurement_match_index)
+PY
+  ); then
+    return 2
+  fi
+  agent-browser --session "$session" eval "(() => {
+$(_latka91_state_js)
+    const selector = $selector_json;
+    const measureSelector = $measure_selector_json || selector;
+    const matches = Array.from(document.querySelectorAll(selector));
+    const measurementMatches = Array.from(document.querySelectorAll(measureSelector));
+    const el = matches[$match_index];
+    if (!el) return JSON.stringify({ found: false, matchIndex: $match_index });
+    let measured = el;
+    if (measureSelector !== selector) {
+      const indexed = measurementMatches[$measurement_match_index];
+      measured = indexed && (indexed === el || el.contains(indexed))
+        ? indexed
+        : (measurementMatches.find((candidate) => candidate === el || el.contains(candidate)) || null);
+    }
+    return JSON.stringify({
+      found: Boolean(measured),
+      matchIndex: $match_index,
+      hovered: el.matches(':hover'),
+      action: latka91Node(el),
+      measurement: latka91Node(measured)
+    });
+  })()" > "$out" 2> "$out.stderr"
+}
+
+_latka91_scan_side() {  # <side> <session> <url> <dir> <stop-at-first 0|1>
+  local side="$1" session="$2" url="$3" dir="$4" stop_first="$5"
+  local index reached rect rest receipt hover probes
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  probes="$dir/probes.jsonl"
+  : > "$probes"
+  # A failed browser step must not end the comparator (set -e): it leaves the
+  # probe files incomplete and the decision falls back to UNMEASURABLE.
+  _latka89_fresh_daemon "$session" || true
+  agent-browser --session "$session" open "$url" 2>&1 | sed -n 1p || true
+  sleep "$PRE_ACTION_WAIT"
+  agent-browser --session "$session" set viewport "$VIEW_W" "$VIEW_H" 2>&1 | sed -n 1p || true
+  freeze_videos "$session" "latka91-$side" || true
+  mask_dynamic_selectors "$session" "latka91-$side" || true
+  if _latka91_rendered_indexes "$session" "$dir/rendered.json"; then
+    for index in $(python3 "$HOVER_INDEX_SCAN_HELPER" indexes "$dir/rendered.json" 2>/dev/null || true); do
+      rect="$dir/$index-rect.json"
+      rest="$dir/$index-rest.json"
+      receipt="$dir/$index-hover.json"
+      hover="$dir/$index-hover-state.json"
+      reached=1
+      if ! capture_target_roi "$session" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" \
+          "$rect" "$index" "" "" >/dev/null 2>&1; then
+        reached=0
+      fi
+      if [ "$reached" = "1" ] && ! restore_visible_target_rect \
+          "$session" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$rect" >/dev/null 2>&1; then
+        reached=0
+      fi
+      if [ "$reached" = "1" ] && ! _latka91_state_snapshot "$session" "$rect" "$rest"; then
+        reached=0
+      fi
+      if [ "$reached" = "1" ] && ! hover_visible_target \
+          "$session" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$rect" "$receipt" >/dev/null 2>&1; then
+        reached=0
+      fi
+      if [ "$reached" = "1" ]; then
+        sleep "$LATKA91_HOVER_SETTLE"
+        _latka91_state_snapshot "$session" "$rect" "$hover" || reached=0
+      fi
+      if ! python3 "$HOVER_INDEX_SCAN_HELPER" probe "$index" "$reached" \
+          "$rect" "$rest" "$receipt" "$hover" >> "$probes"; then
+        printf '{"index": %s, "reached": false, "changed": null, "reason": "probe helper failed"}\n' \
+          "$index" >> "$probes"
+      fi
+      if [ "$stop_first" = "1" ] && python3 "$HOVER_INDEX_SCAN_HELPER" last-stop "$probes"; then
+        break
+      fi
+    done
+  fi
+  agent-browser --session "$session" close >/dev/null 2>&1 || true
+  python3 "$HOVER_INDEX_SCAN_HELPER" summarize "$side" "$dir/rendered.json" "$probes" > "$dir.json" \
+    || printf '{}\n' > "$dir.json"
+}
+
+_latka91_index_scan_eligible() {
+  [ "${VIDEO_COMPARE_HOVER_INDEX_SCAN:-0}" = "1" ] || return 1
+  [ -z "${VIDEO_COMPARE_LATKA91_RERUN:-}" ] || return 1
+  [ -n "$TARGET_ROI_SELECTOR" ] || return 1
+  [[ "$ACTION" == hover:* ]] || return 1
+  [ "${UI_CLONE_VMC_SKIP_RECORD:-0}" != "1" ] || return 1
+  [ -f "$HOVER_INDEX_SCAN_HELPER" ] || return 1
+  return 0
+}
+
+_latka91_rerun() {  # <reference match index>
+  local status=0
+  cleanup_browsers
+  trap - EXIT
+  VIDEO_COMPARE_LATKA91_RERUN=1 VIDEO_COMPARE_REF_MATCH_INDEX="$1" \
+    bash "$LATKA91_SELF" "${LATKA91_ARGV[@]}" || status=$?
+  exit "$status"
+}
+
+# Returns 0 when the caller keeps its UNMEASURABLE exit; otherwise exits.
+_latka91_resolve() {  # <trigger>
+  local trigger="$1" recorded decision kind index scan_dir
+  _latka91_index_scan_eligible || return 0
+  scan_dir="$OUT_DIR/hover-index-scan"
+  recorded="$(target_match_index_from_rect "$TARGET_ROI_REF_RAW" 2>/dev/null || true)"
+  echo "▸ Latka 91 hover index scan ($trigger): probing rendered reference matches"
+  rm -rf "$scan_dir"
+  mkdir -p "$scan_dir"
+  _latka91_scan_side ref "${SESSION}-l91ref" "$ORIG_URL" "$scan_dir/ref" 1 || true
+  decision=$(python3 "$HOVER_INDEX_SCAN_HELPER" decide \
+    "$scan_dir/ref.json" "" "$recorded" "$trigger" "$OUT_DIR") || decision="unmeasurable"
+  if [ "$decision" = "scan-impl" ]; then
+    echo "  reference hover changes 0 of N rendered matches; probing the implementation"
+    _latka91_scan_side impl "${SESSION}-l91impl" "$IMPL_URL" "$scan_dir/impl" 0 || true
+    decision=$(python3 "$HOVER_INDEX_SCAN_HELPER" decide \
+      "$scan_dir/ref.json" "$scan_dir/impl.json" "$recorded" "$trigger" "$OUT_DIR") || decision="unmeasurable"
+  fi
+  read -r kind index <<< "$decision"
+  case "$kind" in
+    rerun)
+      echo "  reference hover first changes match $index; re-recording with match $index forced on both sides"
+      _latka91_rerun "$index"
+      ;;
+    inert-both)
+      echo "INERT-BOTH: reference and implementation hover change 0 of N rendered matches with complete pointer proof"
+      echo "  Selector: $TARGET_ROI_SELECTOR; see $OUT_DIR/target-hover-inert.json"
+      exit 4
+      ;;
+    fail)
+      echo -e "${RED}FAIL: reference hover is inert on every rendered match, implementation hover changes match $index${NC}"
+      echo "  See $OUT_DIR/target-hover-index-scan.json"
+      exit 1
+      ;;
+    *)
+      echo "  hover index scan: no verdict ($decision); see $OUT_DIR/target-hover-index-scan.json"
+      return 0
+      ;;
+  esac
+}
+
 prepare_target_roi_filters() {
   [ -n "$TARGET_ROI_SELECTOR" ] || return 0
   if [ ! -f "$ROI_HELPER" ]; then
@@ -2686,8 +2944,12 @@ else
   freeze_videos "${SESSION}-orig" ref
   mask_dynamic_selectors "${SESSION}-orig" ref
   if [ -n "$TARGET_ROI_SELECTOR" ]; then
+    # Modified by IMSsensory (fork): latka 91 (IMSsensory) - the index-scan re-run
+    # forces the reference match (5th argument); empty, as on every other run,
+    # keeps the unforced reference selection exactly as before.
     if ! capture_target_roi \
-        "${SESSION}-orig" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_REF_RAW"; then
+        "${SESSION}-orig" "$TARGET_ROI_SELECTOR" "$TARGET_MEASURE_SELECTOR" "$TARGET_ROI_REF_RAW" \
+        "${VIDEO_COMPARE_REF_MATCH_INDEX:-}"; then
       echo -e "${RED}UNMEASURABLE: reference hover target ROI capture failed${NC}"
       agent-browser --session "${SESSION}-orig" close 2>/dev/null
       exit 2
@@ -4311,6 +4573,11 @@ if [ -n "$TARGET_ROI_SELECTOR" ]; then
   cp "$TIMING_IMPL_FRAMES/.last-change" "$OUT_DIR/impl-frames/.last-change"
 fi
 
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - the latka 88 receipt is
+# removed BEFORE the author rule below. It stood after that rule's exit 2, so a
+# run ending there kept the receipt of an earlier run (es42 file read in es44).
+rm -f "$OUT_DIR/target-hover-quiet.json" 2>/dev/null || true
+
 # Selector comparisons must prove that the reference interaction produced a
 # visible state change. Otherwise target-local delta frames are all black and
 # ref/impl can vacuously score 1.0 even when hover never reached the recorder.
@@ -4318,6 +4585,10 @@ if [ -n "$TARGET_ROI_SELECTOR" ]; then
   TARGET_REF_FC=$(cat "$OUT_DIR/ref-frames/.first-change" 2>/dev/null || echo 1)
   TARGET_REF_LC=$(cat "$OUT_DIR/ref-frames/.last-change" 2>/dev/null || echo 1)
   if [ "$TARGET_REF_FC" -eq 1 ] && [ "$TARGET_REF_LC" -eq 1 ]; then
+    # Modified by IMSsensory (fork): latka 91 (IMSsensory) - only with
+    # VIDEO_COMPARE_HOVER_INDEX_SCAN=1: probe the other rendered matches before
+    # giving up (re-run, inert-both or FAIL exit here; no verdict falls through).
+    _latka91_resolve author-rule
     echo -e "${RED}UNMEASURABLE: reference selector interaction produced no visible target-local change${NC}"
     echo "  Selector: $TARGET_ROI_SELECTOR"
     echo "  Re-run after confirming the browser hover/click state reaches the recorder."
@@ -4335,7 +4606,8 @@ fi
 # at rest by design); a side with motion (step or excursion over the floor, see
 # _latka88_hover_quiet) keeps the strict comparison, so a missing or extra hover
 # still fails. Floor: the latka 58 per-side MIN_STEP, 2.0 of 255.
-rm -f "$OUT_DIR/target-hover-quiet.json" 2>/dev/null || true
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - the rm of
+# target-hover-quiet.json moved above the author rule.
 if [ -n "$TARGET_ROI_SELECTOR" ] && [[ "$ACTION" == hover:* ]] \
     && [ "$REF_TIMING_SEARCH_START" -gt 1 ] && [ "$IMPL_TIMING_SEARCH_START" -gt 1 ]; then
   if L88_QUIET=$(_latka88_hover_quiet \
@@ -4346,6 +4618,12 @@ if [ -n "$TARGET_ROI_SELECTOR" ] && [[ "$ACTION" == hover:* ]] \
     read -r L88_REF_STEP L88_IMPL_STEP L88_BOTH_QUIET <<< "$L88_QUIET"
     echo "  Hover step (latka 88): ref ${L88_REF_STEP} / impl ${L88_IMPL_STEP} of 255 (floor ${VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP})"
     if [ "$L88_BOTH_QUIET" = "1" ]; then
+      # Modified by IMSsensory (fork): latka 91 (IMSsensory) - a both-quiet run whose
+      # reference match changed 0 watched keys goes through the index scan too.
+      if _latka91_index_scan_eligible && python3 "$HOVER_INDEX_SCAN_HELPER" style-quiet \
+          "$TARGET_ROI_REF_RAW" "$OUT_DIR/ref-video/hover-action.raw.json"; then
+        _latka91_resolve latka88-both-quiet
+      fi
       echo -e "${RED}UNMEASURABLE: hover produced no target-local motion on either side (hover step ref ${L88_REF_STEP} / impl ${L88_IMPL_STEP} of 255, floor ${VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP})${NC}"
       echo "  Delta frames would compare encoder residue; see target-hover-quiet.json. The per-entry fallback probe judges this entry."
       exit 2

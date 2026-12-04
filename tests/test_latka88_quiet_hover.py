@@ -121,7 +121,13 @@ def test_rule_sits_after_the_reference_no_change_check_and_only_for_hover() -> N
     script = VTC.read_text(encoding="utf-8")
     no_change = script.index("reference selector interaction produced no visible target-local change")
     rule = script.index(QUIET_MSG)
-    block_start = script.rindex("rm -f \"$OUT_DIR/target-hover-quiet.json\"", 0, rule)
+    # Modified by IMSsensory (fork): latka 91 (IMSsensory) - the receipt rm now
+    # stands BEFORE the author rule (its exit 2 used to skip the rm and leave a
+    # stale receipt); the quiet rule itself still follows the author rule.
+    rm_quiet = script.index("rm -f \"$OUT_DIR/target-hover-quiet.json\"")
+    assert script.count("rm -f \"$OUT_DIR/target-hover-quiet.json\"") == 1
+    assert rm_quiet < no_change
+    block_start = script.rindex("if [ -n \"$TARGET_ROI_SELECTOR\" ] && [[ \"$ACTION\" == hover:* ]]", 0, rule)
     block = script[block_start:rule]
     assert no_change < block_start
     assert '[[ "$ACTION" == hover:* ]]' in block

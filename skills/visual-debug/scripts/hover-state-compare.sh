@@ -1982,6 +1982,25 @@ fi
 FAIL_COUNT=0
 UNMEASURABLE_COUNT=0
 RUN_COUNT=0
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both counter.
+# Comparator exit 4 = reference and implementation hover change 0 of N rendered
+# matches, pointer proof complete on both sides (target-hover-inert.json). Such
+# a target is neither a measured transition (it leaves the measured= count and
+# the success summary) nor UNMEASURABLE; its selector counts as covered. The
+# gate verdict is decided by the measured targets alone; a run in which every
+# target is inert-both measured nothing and stays UNMEASURABLE (exit 2).
+INERT_BOTH_COUNT=0
+LATKA91_HELPER="$(dirname "$COMPARE")/lib/hover_index_scan.py"
+latka91_record_inert() {  # <name> <attempt-dir> <label>
+  if [ -f "$LATKA91_HELPER" ] \
+    && python3 "$LATKA91_HELPER" validate-inert "$2/target-hover-inert.json" >/dev/null 2>&1; then
+    echo "◌ $1 $3 [$VP_LABEL] — reference and implementation hover change nothing on any rendered match; inspect $2/target-hover-inert.json" >> "$RESULT"
+    INERT_BOTH_COUNT=$((INERT_BOTH_COUNT + 1))
+  else
+    echo "⚠️ $1 unmeasurable [$VP_LABEL] — comparator reported inert-both without a valid target-hover-inert.json" >> "$RESULT"
+    UNMEASURABLE_COUNT=$((UNMEASURABLE_COUNT + 1))
+  fi
+}
 # Review-2 finding 2: per-entry coverage accounting. Every measured
 # target-run records its selector; the fallback probe afterwards covers
 # every PLANNED hover entry that got no measured run — one measured run
@@ -2118,6 +2137,15 @@ PY
   # the loop ended after the first target that reached frame extraction.
   while IFS=$'\t' read -r -u 3 NAME TTYPE SELECTOR; do
     [ -z "$SELECTOR" ] && continue
+    # Modified by IMSsensory (fork): latka 91 (IMSsensory) - the comparator's hover
+    # index scan is enabled for synth-hover-css targets only (es44: the two
+    # targets whose recorded match was inert came from hover-css-rules.json and
+    # match 0 of 10 spec entries, so no fallback probe ever judged them).
+    if [ "$TTYPE" = "synth-hover-css" ]; then
+      export VIDEO_COMPARE_HOVER_INDEX_SCAN=1
+    else
+      export VIDEO_COMPARE_HOVER_INDEX_SCAN=0
+    fi
     AFFECTED_SELECTOR="$(affected_selector_for_hover "$SELECTOR" 2>/dev/null || true)"
     RUN_COUNT=$((RUN_COUNT + 1))
     # Modified by IMSsensory (fork): latka 83 (IMSsensory) - MEASURED_SEL_FILE gets the
@@ -2162,6 +2190,10 @@ PY
         echo "❌ $NAME divergence [$VP_LABEL] — inspect $TARGET_DIR/diff-frames/; no capture retry allowed" >> "$RESULT"
         FAIL_COUNT=$((FAIL_COUNT + 1))
         ;;
+      4)
+        # Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both.
+        latka91_record_inert "$NAME" "$TARGET_DIR" inert-both
+        ;;
       2)
         RETRY_SESSION="${MEASURE_SESSION}-retry1"
         RETRY_DIR="${TARGET_DIR}-retry-1"
@@ -2194,6 +2226,10 @@ PY
           1)
             echo "❌ $NAME divergence-after-retry [$VP_LABEL] — attempts: $TARGET_DIR and $RETRY_DIR" >> "$RESULT"
             FAIL_COUNT=$((FAIL_COUNT + 1))
+            ;;
+          4)
+            # Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both on the retry.
+            latka91_record_inert "$NAME" "$RETRY_DIR" inert-both-after-retry
             ;;
           *)
             FIRST_REASON=$(capture_retry_reason "$TARGET_DIR" 2>/dev/null || true)
@@ -2264,6 +2300,10 @@ PY
     echo >> "$RESULT"
   done 3< "$VP_TARGETS"
 done
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - the scan switch is per target.
+unset VIDEO_COMPARE_HOVER_INDEX_SCAN
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - measured transitions exclude inert-both.
+MEASURED_RUN_COUNT=$((RUN_COUNT - INERT_BOTH_COUNT))
 
 # Review-2 finding 2: the fallback probe runs when there are unmeasured
 # planned hover entries. Entries covered by a measured run do not need a
@@ -2331,15 +2371,22 @@ fi
 
 {
   echo
-  echo "# coverage: measured=$RUN_COUNT failed=$FAIL_COUNT unmeasurable=$UNMEASURABLE_COUNT fallbackFailed=$FALLBACK_FAILED"
+  # Modified by IMSsensory (fork): latka 91 (IMSsensory) - MEASURED_RUN_COUNT equals
+  # RUN_COUNT when no target is inert-both, so those runs print exactly as before.
+  echo "# coverage: measured=$MEASURED_RUN_COUNT failed=$FAIL_COUNT unmeasurable=$UNMEASURABLE_COUNT fallbackFailed=$FALLBACK_FAILED"
+  if [ "$INERT_BOTH_COUNT" -gt 0 ]; then
+    echo "# hover-inert-both: count=$INERT_BOTH_COUNT (not measured transitions, not unmeasurable)"
+  fi
   if [ "$FALLBACK_FAILED" -eq 1 ]; then
     echo "❌ fallback probe FAILED for at least one unmeasured hoverable entry (hover-fallback.json)"
   elif [ "$FAIL_COUNT" -gt 0 ]; then
-    echo "❌ $FAIL_COUNT/$RUN_COUNT hover target-run(s) diverged"
+    echo "❌ $FAIL_COUNT/$MEASURED_RUN_COUNT hover target-run(s) diverged"
   elif [ "$UNMEASURABLE_COUNT" -gt 0 ]; then
-    echo "⚠️ $UNMEASURABLE_COUNT/$RUN_COUNT hover target-run(s) unmeasurable"
+    echo "⚠️ $UNMEASURABLE_COUNT/$MEASURED_RUN_COUNT hover target-run(s) unmeasurable"
+  elif [ "$INERT_BOTH_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
+    echo "⚠️ 0 measured hover target-runs; all $INERT_BOTH_COUNT target(s) inert-both"
   else
-    echo "✅ all $RUN_COUNT measured hover target-run(s) within SSIM threshold; fallback probe covered the rest"
+    echo "✅ all $MEASURED_RUN_COUNT measured hover target-run(s) within SSIM threshold; fallback probe covered the rest"
   fi
 } >> "$RESULT"
 
@@ -2351,6 +2398,9 @@ echo "Wrote $RESULT"
 if [ "$FALLBACK_FAILED" -eq 1 ] || [ "$FAIL_COUNT" -gt 0 ]; then
   exit 1
 elif [ "$UNMEASURABLE_COUNT" -gt 0 ]; then
+  exit 2
+# Modified by IMSsensory (fork): latka 91 (IMSsensory) - inert-both alone measured nothing.
+elif [ "$INERT_BOTH_COUNT" -gt 0 ] && [ "$MEASURED_RUN_COUNT" -eq 0 ]; then
   exit 2
 fi
 exit 0
