@@ -279,6 +279,13 @@ EVAL_JS='(async () => {
   // (No apostrophes in this block: EVAL_JS is a single-quoted shell string.)
   const PAINTLESS_WALK_BUDGET = 2000;
   const PAINTING_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "SVG", "PICTURE", "IFRAME"]);
+  // >>> latka 98 (IMSsensory)
+  // SVG graphics elements paint through fill and stroke, which the CSS checks
+  // below do not read; without them a swapped path or shape inside an svg was
+  // dropped as paintless, so an SVG asset replacement left no structural shift.
+  for (const tag of ["PATH", "CIRCLE", "ELLIPSE", "LINE", "POLYGON", "POLYLINE", "RECT",
+    "TEXT", "TSPAN", "TEXTPATH", "USE", "IMAGE", "FOREIGNOBJECT"]) PAINTING_TAGS.add(tag);
+  // <<< latka 98
   const EMPTY_PSEUDO_CONTENT = String.fromCharCode(34, 34);
   const colorPaints = (value) => {
     const v = String(value || "").trim().toLowerCase();

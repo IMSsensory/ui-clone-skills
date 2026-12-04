@@ -43,6 +43,11 @@ class El {
     this.shadowRoot = null;
     for (const c of children || []) this.append(c);
   }
+  // >>> latka 98 (IMSsensory)
+  // A real Element exposes tagName (upper case for HTML); the fork paint
+  // predicate in capture-states.sh reads it to recognise replaced elements.
+  get tagName() { return String(this.localName || '').toUpperCase(); }
+  // <<< latka 98
   get id() { return this.attrs.id || ''; }
   get className() { return this.attrs.class || ''; }
   set className(v) { this.attrs.class = v; }
