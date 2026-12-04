@@ -676,6 +676,64 @@ def _latka96_measured_identical(ref_dir: Path, measured_path: Path) -> bool:
 
 
 # <<< latka 96
+# >>> latka 96b (IMSsensory)
+# Modified by IMSsensory (fork): latka 96b (IMSsensory) - the latka 96 pair
+# helper bound a transition-spec row when "hover" was a substring of its
+# trigger, so "not-hover" or "hoverable" earned the measured-run exception
+# (review round 22 FB1). The helper is redefined here, after latka 96 and
+# before main, so every caller (main latka96-identical-pair, the measured
+# scan, the verdict loop) resolves this version at call time. A row binds only
+# when its trigger, stripped and lower-cased, is one of the producer's
+# HOVER_TRIGGERS (scripts/extract/capture-region-artifacts.py): "hover" or
+# "css-hover". build_plan keeps its own upstream filter, untouched.
+_LATKA96B_HOVER_TRIGGERS = frozenset({"hover", "css-hover"})
+
+
+def _latka96b_identical_reference_pair(ref_dir: Path, entry_id: str) -> bool:
+    try:
+        spec = json.loads((ref_dir / "transition-spec.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    rows = spec.get("transitions") if isinstance(spec, dict) else spec
+    if not isinstance(rows, list):
+        return False
+    bound = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("trigger") or "").strip().lower() in _LATKA96B_HOVER_TRIGGERS
+        and str(row.get("id") or "hover-entry") == entry_id
+    ]
+    if len(bound) != 1:
+        return False
+    frames = bound[0].get("reference_frames")
+    if (
+        not isinstance(frames, list)
+        or len(frames) != 2
+        or not all(isinstance(item, str) and item for item in frames)
+        or frames[0] == frames[1]
+    ):
+        return False
+    digests: list[str] = []
+    for value in frames:
+        rel = Path(value)
+        if rel.is_absolute() or ".." in rel.parts:
+            return False
+        path = ref_dir / rel
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        digest = _latka96_raster_digest(path)
+        if digest is None:
+            return False
+        digests.append(digest)
+    return digests[0] == digests[1]
+
+
+_latka96_identical_reference_pair = _latka96b_identical_reference_pair  # noqa: F811
+# <<< latka 96b
 def main(argv: list[str] | None = None) -> int:
     import sys
 
