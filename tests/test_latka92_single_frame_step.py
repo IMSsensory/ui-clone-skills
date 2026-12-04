@@ -444,7 +444,19 @@ def test_frame_align_untouched():
     ) if shutil.which("git") else None
     if pre is None or pre.returncode != 0:
         pytest.skip("preimage revision not reachable")
-    assert FRAME_ALIGN.read_text(encoding="utf-8") == pre.stdout
+    # latka 92b (IMSsensory): a later fenced insert-only hunk is not a change by latka 92.
+    assert _strip_later_fences_92b(FRAME_ALIGN.read_text(encoding="utf-8"), pre.stdout) == pre.stdout
+
+
+def _strip_later_fences_92b(text: str, pre: str) -> str:
+    """Drop fenced latka blocks absent from the preimage (latka 92b, IMSsensory)."""
+    known = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", pre, flags=re.M))
+
+    def drop(match: re.Match) -> str:
+        return match.group(0) if match.group(1) in known else ""
+
+    return re.sub(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)\n.*?^[ \t]*# <<< latka \1\n",
+                  drop, text, flags=re.S | re.M)
 
 
 def test_no_preimage_line_is_removed():
