@@ -2373,6 +2373,15 @@ hover_fallback_has_unmeasured_entries() {
       python3 -m ui_clone.gates.hover_probe plan "$REF_DIR" > "$PLAN_FILE" 2>/dev/null; then
     return 0
   fi
+  # >>> latka 96 (IMSsensory)
+  # Modified by IMSsensory (fork): latka 96 (IMSsensory) - a measured entry
+  # whose transition-spec reference rasters are identical still needs the
+  # fallback probe, which samples it for the raster inventory.
+  if PYTHONPATH="$SCRIPT_PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 -m ui_clone.gates.hover_probe latka96-measured-identical "$REF_DIR" "$MEASURED_SEL_FILE" >/dev/null 2>&1; then
+    return 0
+  fi
+  # <<< latka 96
   python3 - "$PLAN_FILE" "$MEASURED_SEL_FILE" <<'PY'
 import json
 import sys

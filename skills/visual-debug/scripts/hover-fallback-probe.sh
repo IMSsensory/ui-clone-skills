@@ -62,6 +62,11 @@ if [ -z "$SAMPLES_FILE" ]; then
     for IDX in $(seq 0 $((ENTRY_COUNT - 1))); do
       ENTRY="$(printf '%s' "$PLAN_JSON" | python3 -c "import json,sys;print(json.dumps(json.load(sys.stdin)[$IDX]))")"
       EID="$(printf '%s' "$ENTRY" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")"
+      # >>> latka 96 (IMSsensory)
+      # Modified by IMSsensory (fork): latka 96 (IMSsensory) - per-entry flag for
+      # the extra sample of a measured entry (see below).
+      L96_PROBED=0
+      # <<< latka 96
       # entries covered by a measured hover-state-compare run skip sampling
       # (the verdict marks them "measured" from the same file)
       if [ -n "${UI_CLONE_HOVER_MEASURED_FILE:-}" ] && [ -f "${UI_CLONE_HOVER_MEASURED_FILE:-}" ]; then
@@ -71,6 +76,21 @@ entry = json.load(sys.stdin)
 measured = {l.strip() for l in open('$UI_CLONE_HOVER_MEASURED_FILE', encoding='utf-8') if l.strip()}
 print('1' if any(s in measured for s in entry.get('selectors') or []) else '0')
 " 2>/dev/null || echo 0)"
+        # >>> latka 96 (IMSsensory)
+        # Modified by IMSsensory (fork): latka 96 (IMSsensory) - a measured entry
+        # is still sampled when its transition-spec entry is bound to two distinct
+        # reference_frames paths that point to existing, non-empty rasters with an
+        # equal pixel digest. capture-artifact-inventory accepts such an identical
+        # pair only on this probe's live verdict (measuredChannels), which a
+        # skipped entry never gets. The verdict keeps the measured run apart as
+        # coveredByMeasuredRun: true.
+        if [ "$IS_MEASURED" = "1" ] && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -m ui_clone.gates.hover_probe latka96-identical-pair "$REF_DIR" "$EID" >/dev/null 2>&1; then
+          IS_MEASURED=0
+          L96_PROBED=1
+          echo "▸ $EID covered by measured run, reference rasters identical — probing for the raster inventory (latka 96)"
+        fi
+        # <<< latka 96
         if [ "$IS_MEASURED" = "1" ]; then
           echo "▸ $EID covered by measured run — skipping probe sampling"
           continue
@@ -565,6 +585,16 @@ if isinstance(value, dict):
     open(samples_path, "w", encoding="utf-8").write(json.dumps(samples))
 PY
       rm -f "$RAW_FILE" "$FORCED_FILE"
+      # >>> latka 96 (IMSsensory)
+      # Modified by IMSsensory (fork): latka 96 (IMSsensory) - after the extra
+      # sample of a measured entry, release the pointer and return to the top so
+      # a later entry does not start under a held hover or a scrolled page.
+      if [ "$L96_PROBED" = "1" ]; then
+        agent-browser --session "$SESSION" mouse move 0 0 >/dev/null 2>&1 || true
+        agent-browser --session "$SESSION" eval "window.scrollTo({top:0,behavior:'instant'})" >/dev/null 2>&1 || true
+        agent-browser --session "$SESSION" wait 300 >/dev/null 2>&1 || true
+      fi
+      # <<< latka 96
     done
   fi
 fi

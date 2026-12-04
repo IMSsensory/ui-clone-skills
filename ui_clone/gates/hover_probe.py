@@ -580,10 +580,115 @@ def evaluate_entry(
     }
 
 
+# >>> latka 96 (IMSsensory)
+# Modified by IMSsensory (fork): latka 96 (IMSsensory) - an entry covered by a
+# measured hover-state-compare run used to skip the probe and carry only the
+# status "measured". capture-artifact-inventory accepts an identical idle/active
+# raster pair only on a live verdict listing "size" in measuredChannels, so the
+# skip removed the evidence the inventory stands on. Such an entry is now
+# sampled when, and only when, exactly one hover transition-spec entry carries
+# its id and binds two distinct relative reference_frames paths to existing,
+# non-empty, decodable rasters with an equal pixel digest (the inventory digest:
+# sha256 over "WxH:RGBA" and the RGBA bytes). The probe verdict stays the
+# entry's status; the measured run is a separate coveredByMeasuredRun flag.
+def _latka96_raster_digest(path: Path) -> str | None:
+    import hashlib
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(path) as source:
+            source.load()
+            rgba = source.convert("RGBA")
+    except Exception:
+        return None
+    if rgba.width <= 1 or rgba.height <= 1:
+        return None
+    extrema = rgba.getextrema()
+    if extrema[3][1] == 0 or all(low == high for low, high in extrema):
+        return None
+    digest = hashlib.sha256()
+    digest.update(f"{rgba.width}x{rgba.height}:RGBA\0".encode())
+    digest.update(rgba.tobytes())
+    return digest.hexdigest()
+
+
+def _latka96_identical_reference_pair(ref_dir: Path, entry_id: str) -> bool:
+    try:
+        spec = json.loads((ref_dir / "transition-spec.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    rows = spec.get("transitions") if isinstance(spec, dict) else spec
+    if not isinstance(rows, list):
+        return False
+    bound = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and "hover" in str(row.get("trigger") or "").lower()
+        and str(row.get("id") or "hover-entry") == entry_id
+    ]
+    if len(bound) != 1:
+        return False
+    frames = bound[0].get("reference_frames")
+    if (
+        not isinstance(frames, list)
+        or len(frames) != 2
+        or not all(isinstance(item, str) and item for item in frames)
+        or frames[0] == frames[1]
+    ):
+        return False
+    digests: list[str] = []
+    for value in frames:
+        rel = Path(value)
+        if rel.is_absolute() or ".." in rel.parts:
+            return False
+        path = ref_dir / rel
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        digest = _latka96_raster_digest(path)
+        if digest is None:
+            return False
+        digests.append(digest)
+    return digests[0] == digests[1]
+
+
+def _latka96_measured_identical(ref_dir: Path, measured_path: Path) -> bool:
+    try:
+        measured = {
+            line.strip()
+            for line in measured_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+    except OSError:
+        return False
+    for plan in build_plan(ref_dir):
+        if any(s in measured for s in plan.get("selectors") or []) and (
+            _latka96_identical_reference_pair(ref_dir, str(plan["id"]))
+        ):
+            return True
+    return False
+
+
+# <<< latka 96
 def main(argv: list[str] | None = None) -> int:
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
+    # >>> latka 96 (IMSsensory)
+    # Modified by IMSsensory (fork): latka 96 (IMSsensory) - exit 0 when the
+    # entry has an identical reference raster pair (latka96-identical-pair) or
+    # when any measured plan entry has one (latka96-measured-identical).
+    if len(args) == 3 and args[0] == "latka96-identical-pair":
+        return 0 if _latka96_identical_reference_pair(Path(args[1]), args[2]) else 1
+    if len(args) == 3 and args[0] == "latka96-measured-identical":
+        return 0 if _latka96_measured_identical(Path(args[1]), Path(args[2])) else 1
+    # <<< latka 96
     if len(args) == 2 and args[0] == "plan":
         print(json.dumps(build_plan(Path(args[1])), indent=2))
         return 0
@@ -632,6 +737,17 @@ def main(argv: list[str] | None = None) -> int:
             if measured_selectors and any(
                 s in measured_selectors for s in p.get("selectors") or []
             ):
+                # >>> latka 96 (IMSsensory)
+                # Modified by IMSsensory (fork): latka 96 (IMSsensory) - the probe
+                # sampled this measured entry (identical reference pair): its own
+                # verdict is the status and the measured run is a separate flag,
+                # so the coverage counters see the entry exactly once.
+                if _latka96_identical_reference_pair(ref_dir, str(p["id"])):
+                    latka96_entry = evaluate_entry(p, samples.get(str(p["id"])))
+                    latka96_entry["coveredByMeasuredRun"] = True
+                    entries.append(latka96_entry)
+                    continue
+                # <<< latka 96
                 entries.append(
                     {
                         "id": p["id"],
