@@ -168,6 +168,16 @@ VIDEO_COMPARE_TARGET_NOISE_ARC_ONSET_LEVEL="0.25"
 # cluster; a real long transition keeps producing adjacent 10fps source
 # samples, while a change after a 0.5-second settled gap is encoder residue.
 VIDEO_COMPARE_TARGET_TIMING_CLUSTER_GAP_FRAMES="30"
+# Modified by IMSsensory (fork): latka 92 (IMSsensory) - single-frame step exception
+# for the arc verdict (lib/single_frame_step.py). Fixed constants, not knobs:
+# per-side settled step floor (of 255, the latka 58 MIN_STEP), min/max step
+# ratio, band of the step around the pre-onset / settled level, and the
+# centered median width (rows). es45 `.utility-nav ... li a`: steps ref 18.27 /
+# impl 17.84 (ratio 0.977), one-frame jump on both sides (Codex P1).
+VIDEO_COMPARE_TARGET_SINGLE_STEP_MIN_STEP="2.0"
+VIDEO_COMPARE_TARGET_SINGLE_STEP_RATIO="0.90"
+VIDEO_COMPARE_TARGET_SINGLE_STEP_BAND="0.20"
+VIDEO_COMPARE_TARGET_SINGLE_STEP_FILTER_ROWS="5"
 # Independent hover recordings can disagree for up to three source samples at
 # action onset. Classify by elapsed time, not extracted row count: a 10fps WebM
 # expanded to 60fps produces six duplicate rows for each 100ms source sample.
@@ -503,6 +513,9 @@ if [ -z "${VIDEO_COMPARE_LATKA91_RERUN:-}" ]; then
   rm -f "$OUT_DIR/target-hover-index-scan.json" "$OUT_DIR/target-hover-inert.json" 2>/dev/null || true
   rm -rf "$OUT_DIR/hover-index-scan" 2>/dev/null || true
 fi
+# Modified by IMSsensory (fork): latka 92 (IMSsensory) - the single-frame step
+# receipt is per run as well.
+rm -f "$OUT_DIR/target-single-frame-step.json" 2>/dev/null || true
 
 TARGET_ROI_PADDING="${VIDEO_COMPARE_TARGET_PADDING:-12}"
 TARGET_ROI_REF_RAW="$OUT_DIR/ref-video/target-rect.raw.json"
@@ -3661,6 +3674,72 @@ if not any(
 PY
 }
 
+# Modified by IMSsensory (fork): latka 92 (IMSsensory) - single-frame step exception
+# for the author's arc rule (lib/frame-align.sh arc_timing_verdict: "one side has
+# no detected motion (missing transition)"; latka 65 keeps such a side out of the
+# noise-level arc). es45 `.utility-nav .hs-menu-wrapper.hs-menu-flow-horizontal>ul
+# li a`: text-decoration-line none -> underline lands in ONE recorded frame on
+# both sides; ref also fired a second change point when VP8 re-quantized the
+# settled frame (f-073: 127 px, max 18 of 255), impl's did not cross 89 px
+# (f-081: 63 px). Strict arcs 2 / 0 -> FAIL, while 3 of 3 re-runs passed.
+# Decision (Codex consultation arc0, C): only when exactly one side has strict
+# arc 0 from exactly ONE change point, both settled steps clear 2.0 of 255 with
+# ratio >= 0.90, both first change points are a one-frame jump (within 0.20 of
+# the step from the pre-onset level before and from the settled level at it)
+# and both 5-row medians stay within 0.20 of the step around the settled level
+# from there on, the arc verdict runs as 0/0 (the author's no-verdict branch).
+# Nothing else changes; a ramp, a missing hover (0 points or step < 2) or a
+# late change over 0.20 of the step keeps the strict verdict.
+SINGLE_FRAME_STEP_HELPER="$VMC_SCRIPT_DIR/lib/single_frame_step.py"
+
+# _latka92_point_count <frames-dir> <search-start>: the number of change points
+# the author's analyze_timing reports, counted by analyze_timing itself on a
+# symlink copy (the frames dir keeps its .first-change / .last-change).
+_latka92_point_count() {
+  local dir="$1" start="$2" tmp out
+  tmp=$(mktemp -d) || return 1
+  if ! ln -s "$dir"/f-*.png "$tmp"/ 2>/dev/null; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! out=$(FRAME_CHANGE_CLUSTER_GAP_FRAMES="$VIDEO_COMPARE_TARGET_TIMING_CLUSTER_GAP_FRAMES" \
+      analyze_timing "$tmp" "latka92" "$start"); then
+    rm -rf "$tmp"
+    return 1
+  fi
+  rm -rf "$tmp"
+  sed -n 's/^  latka92: \([0-9][0-9]*\) change points detected.*/\1/p' <<< "$out"
+}
+
+# _latka92_single_frame_step: exit 0 when the exception holds (the caller then
+# passes arc 0/0 to arc_timing_verdict). Reads REF_FC/REF_LC/IMPL_FC/IMPL_LC,
+# the timing and delta frame dirs and the timing search starts.
+_latka92_single_frame_step() {
+  local ref_arc=$((REF_LC - REF_FC)) impl_arc=$((IMPL_LC - IMPL_FC))
+  local zero_dir zero_start zero_fc points
+  [ -n "$TARGET_ROI_SELECTOR" ] || return 1
+  [[ "$ACTION" != "splash" ]] || return 1
+  if [ "$ref_arc" -eq 0 ] && [ "$impl_arc" -gt 0 ]; then
+    zero_dir="$TIMING_REF_FRAMES"; zero_start="$REF_TIMING_SEARCH_START"; zero_fc="$REF_FC"
+  elif [ "$impl_arc" -eq 0 ] && [ "$ref_arc" -gt 0 ]; then
+    zero_dir="$TIMING_IMPL_FRAMES"; zero_start="$IMPL_TIMING_SEARCH_START"; zero_fc="$IMPL_FC"
+  else
+    return 1
+  fi
+  points="0"
+  if [ "$zero_fc" -gt 1 ]; then
+    points=$(_latka92_point_count "$zero_dir" "$zero_start") || points=""
+    [ -n "$points" ] || points="uncounted"
+  fi
+  python3 "$SINGLE_FRAME_STEP_HELPER" \
+    "$COMPARE_REF_FRAMES" "$REF_TIMING_SEARCH_START" "$REF_FC" "$REF_LC" \
+    "$COMPARE_IMPL_FRAMES" "$IMPL_TIMING_SEARCH_START" "$IMPL_FC" "$IMPL_LC" \
+    "$points" "$TARGET_ROI_PADDING" \
+    "$VIDEO_COMPARE_TARGET_SINGLE_STEP_MIN_STEP" "$VIDEO_COMPARE_TARGET_SINGLE_STEP_RATIO" \
+    "$VIDEO_COMPARE_TARGET_SINGLE_STEP_BAND" "$VIDEO_COMPARE_TARGET_SINGLE_STEP_FILTER_ROWS" \
+    "$OUT_DIR/target-single-frame-step.json"
+}
+
 # fork patch 58 (IMSsensory): settling-time arc verdict for a selector hover
 # whose strict change-point arc is decided by post-settle WebM residue.
 # Args: ref_dir ref_first ref_last impl_dir impl_first impl_last max_delta
@@ -4837,6 +4916,19 @@ else
   fi
   ARC_VERDICT_FAIL=0
   ARC_VERDICT_OUTPUT=""
+  # Modified by IMSsensory (fork): latka 92 (IMSsensory) - a side with strict arc 0
+  # from ONE change point against a real arc may be one discrete step on both
+  # sides; then (only then) the arc verdict below reads 0/0 and the strict last
+  # changes are restored right after it. Runs only when a strict arc is 0, so
+  # two positive arcs take exactly the author's path.
+  L92_SAVED_LC=""
+  if [ "$REF_LC" -eq "$REF_FC" ] || [ "$IMPL_LC" -eq "$IMPL_FC" ]; then
+    if _latka92_single_frame_step; then
+      L92_SAVED_LC="$REF_LC $IMPL_LC"
+      REF_LC="$REF_FC"
+      IMPL_LC="$IMPL_FC"
+    fi
+  fi
   if ARC_VERDICT_OUTPUT=$(arc_timing_verdict \
       "$REF_FC" "$REF_LC" "$IMPL_FC" "$IMPL_LC" \
       "$VIDEO_COMPARE_ARC_DELTA"); then
@@ -4856,6 +4948,11 @@ else
       printf '%s\n' "$ARC_VERDICT_OUTPUT" \
         | sed 's/  ❌ arc timing:/  ⚠ provisional arc timing:/'
     fi
+  fi
+  # Modified by IMSsensory (fork): latka 92 (IMSsensory) - strict last changes back
+  # for every consumer after the arc verdict (receipts, retry, noise arc).
+  if [ -n "$L92_SAVED_LC" ]; then
+    read -r REF_LC IMPL_LC <<< "$L92_SAVED_LC"
   fi
   # fork patch 58 (IMSsensory): a residue-dominated selector hover keeps firing
   # change points after it settled, so its strict arc ends at a random lull.
