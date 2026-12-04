@@ -263,3 +263,47 @@ def test_comparator_files_are_untouched(rel: str) -> None:
         pytest.skip("preimage revision not reachable")
     # latka 95d (IMSsensory): a later fenced insert-only hunk is not a change by latka 95c.
     assert _strip_later_fences((ROOT / rel).read_text(encoding="utf-8"), pre) == pre
+
+
+# >>> latka 95e (IMSsensory)
+# Modified by IMSsensory (fork): latka 95e (IMSsensory) - the insert-only test
+# above removes every 95c block before it compares with 86b9784, so a change
+# inside a 95c block passed (review round 22 IO1, 2 of 2: thin_change_proof.py
+# and the latka 95 test). The text of every 95c block is pinned here by
+# SHA-256. Later fenced blocks absent from the preimage, nested inside a 95c
+# block too, are dropped first. The hash is a constant because the latka 95c
+# applier lives outside git (tmp/), so a clean checkout cannot regenerate the
+# block text from it.
+_LATKA95E_BLOCK_SHA256 = {
+    "scripts/verify/lib/thin_change_proof.py": (
+        "bd5dc5d1e7d5e7aa9b2fa438cd3a4118716aed53cc44af2061bcbe147a704b81",
+    ),
+    "tests/test_latka95_thin_change_proof.py": (
+        "84d5b56a828e854bb36a05361fef67f5f46173dda90562b44ea008ac1025a561",
+        "673e4cccf1e7c56f28f4e8af4cf03d05549f307f2a31908b34e5b38909392ab9",
+    ),
+}
+
+
+def _latka95e_own_blocks(text: str, pre: str) -> list[str]:
+    known = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", pre, flags=re.M))
+    known.add("95c")
+    found = set(re.findall(r"^[ \t]*# >>> latka ([0-9]+[a-z]?) \(IMSsensory\)$", text, flags=re.M))
+    for ident in sorted(found - known):
+        text = re.sub(rf"^[ \t]*# >>> latka {ident} \(IMSsensory\)\n.*?^[ \t]*# <<< latka {ident}\n",
+                      "", text, flags=re.S | re.M)
+    return re.findall(rf"^[ \t]*{re.escape(BEGIN)}\n.*?^[ \t]*{re.escape(END)}\n", text, flags=re.S | re.M)
+
+
+@pytest.mark.parametrize("rel", ["scripts/verify/lib/thin_change_proof.py",
+                                 "tests/test_latka95_thin_change_proof.py"])
+def test_latka95e_own_block_text_is_pinned(rel: str) -> None:
+    import hashlib
+
+    pre = _preimage(rel)
+    if pre is None:
+        pytest.skip("preimage revision not reachable")
+    blocks = _latka95e_own_blocks((ROOT / rel).read_text(encoding="utf-8"), pre)
+    digests = tuple(hashlib.sha256(block.encode("utf-8")).hexdigest() for block in blocks)
+    assert digests == _LATKA95E_BLOCK_SHA256[rel]
+# <<< latka 95e
