@@ -2660,8 +2660,17 @@ _selector_working_video() {
   # as well inflated a 10fps selector recording to 60fps and encoded the same
   # duplicate frames twice.
   # Modified by IMSsensory (fork): latka 83 (IMSsensory) - ffmpeg must not read the caller's stdin.
+  # Modified by IMSsensory (fork): latka 88 (IMSsensory) - the working clip is lossless VP9
+  # with one keyframe. The old `libvpx -b:v 1000k` encode had libvpx's default
+  # 128-frame keyframe interval: a VP8 keyframe at 4.267-4.300 s in 6 of 6 es39
+  # clips, rows 257/259 at 60 fps, where the whole ROI jumped by a mean 8.8-22.0
+  # of 255 on both sides, and the lossy re-encode kept firing change points after
+  # the hover settled (.button--primary strict arc ref 188 / impl 104 offline).
+  # Lossless decodes pixel-identical to raw.webm (max difference 0, 6 of 6 clips),
+  # arc 28 / 32 as on raw.webm itself; 0.6-0.8 s and 1.8-2.9 MB per 5 s clip.
+  # -g 9999 is 333 s at 30 fps, above any RECORD_DURATION: one keyframe per window.
   if ! ffmpeg -nostdin -y -ss "$trim_start" -i "$raw" -t "$RECORD_DURATION" \
-      -an -c:v libvpx -b:v 1000k -deadline realtime -cpu-used 8 \
+      -an -c:v libvpx-vp9 -lossless 1 -deadline realtime -cpu-used 8 -row-mt 1 -g 9999 \
       "$working" 2> "$fflog"; then
     echo -e "${RED}UNMEASURABLE: selector ${side} working WebM trim failed${NC}"
     echo "  ffmpeg stderr (tail):"
@@ -2747,6 +2756,83 @@ build_target_roi_delta_frames() {
     fi
   done
   [ "$(find "$delta_dir" -maxdepth 1 -type f -name 'f-*.png' | wc -l | tr -d ' ')" -gt 0 ]
+}
+
+# Modified by IMSsensory (fork): latka 88 (IMSsensory) - per-side hover motion on the
+# target-local delta frames, for the quiet-hover rule below. Per row: mean over
+# the ROI (padding removed) of the max channel, the amplitude latka 58 measures.
+# pre = median of the rows before the onset; step = |median(second half of the
+# rows from the onset) - pre|; band / excursion = max |FILTER_ROWS median - pre|
+# before / from the onset. A side is quiet when step < floor and excursion <
+# band + floor (a hover that animates and returns to rest is not quiet).
+# Measured on 12 distinct hover runs at 1440x900 (es27, es39, es41): 8 runs with
+# real hover motion read step 9.29-98.80 of 255 per side; the 4 runs of the two
+# targets whose hover changes no computed style (.footer__menu a, .menu-primary
+# ul>li, es39 and es41) read step 0.45-1.57 and excursion - band <= 0.00.
+# Output: '<ref step> <impl step> <1 when both sides are quiet, else 0>'.
+_latka88_hover_quiet() {
+  python3 - "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+(ref_dir, ref_start, impl_dir, impl_start, padding, floor, rows, out_json) = sys.argv[1:]
+padding = int(padding)
+floor = float(floor)
+rows = int(rows)
+if floor <= 0 or rows < 1 or rows % 2 == 0:
+    raise SystemExit(1)
+
+
+def amplitude(directory):
+    values = []
+    for index, path in enumerate(sorted(Path(directory).glob("f-*.png")), start=1):
+        if path.name != "f-%06d.png" % index:
+            raise SystemExit(1)
+        pixels = np.asarray(Image.open(path).convert("RGB"), dtype=np.float64)
+        if padding > 0 and pixels.shape[0] > 2 * padding and pixels.shape[1] > 2 * padding:
+            pixels = pixels[padding:-padding, padding:-padding]
+        values.append(float(pixels.max(axis=2).mean()))
+    return np.asarray(values, dtype=np.float64)
+
+
+def side(directory, start):
+    series = amplitude(directory)
+    start = int(start)
+    if start < 2 or len(series) - (start - 1) < 2:
+        raise SystemExit(1)
+    half = rows // 2
+    filtered = np.asarray(
+        [float(np.median(series[max(0, i - half) : i + half + 1])) for i in range(len(series))]
+    )
+    pre = float(np.median(series[: start - 1]))
+    post = series[start - 1 :]
+    step = abs(float(np.median(post[len(post) // 2 :])) - pre)
+    band = float(np.max(np.abs(filtered[: start - 1] - pre)))
+    excursion = float(np.max(np.abs(filtered[start - 1 :] - pre)))
+    quiet = step < floor and excursion < band + floor
+    return {"step": step, "preLevel": pre, "preBand": band, "excursion": excursion,
+            "onsetFrame": start, "rows": int(len(series)), "quiet": bool(quiet)}
+
+
+ref = side(ref_dir, ref_start)
+impl = side(impl_dir, impl_start)
+both = ref["quiet"] and impl["quiet"]
+Path(out_json).write_text(json.dumps({
+    "schemaVersion": 1,
+    "rule": "latka88-quiet-hover",
+    "floor": floor,
+    "filterRows": rows,
+    "padding": padding,
+    "ref": ref,
+    "impl": impl,
+    "bothQuiet": bool(both),
+}, indent=2) + "\n", encoding="utf-8")
+print("%.3f %.3f %d" % (ref["step"], impl["step"], 1 if both else 0))
+PY
 }
 
 _extract_frames() {
@@ -4004,6 +4090,36 @@ if [ -n "$TARGET_ROI_SELECTOR" ]; then
     echo "  Selector: $TARGET_ROI_SELECTOR"
     echo "  Re-run after confirming the browser hover/click state reaches the recorder."
     exit 2
+  fi
+fi
+
+# Modified by IMSsensory (fork): latka 88 (IMSsensory) - a hover with no target-local motion
+# on EITHER side is UNMEASURABLE, like the reference without visible change above.
+# Its encoder residue still fires change points, so the strict arc and the
+# delta-frame SSIM compared noise with noise: es39/es41 .footer__menu a FAIL
+# 185-186 frames and "missing transition" (ref arc 0); .menu-primary ul>li FAIL
+# 218-225 frames while the raw ref and impl frames match. Never a pass: the
+# per-entry fallback probe judges the entry. Only plain hover: (hover-and-out ends
+# at rest by design); a side with motion (step or excursion over the floor, see
+# _latka88_hover_quiet) keeps the strict comparison, so a missing or extra hover
+# still fails. Floor: the latka 58 per-side MIN_STEP, 2.0 of 255.
+rm -f "$OUT_DIR/target-hover-quiet.json" 2>/dev/null || true
+if [ -n "$TARGET_ROI_SELECTOR" ] && [[ "$ACTION" == hover:* ]] \
+    && [ "$REF_TIMING_SEARCH_START" -gt 1 ] && [ "$IMPL_TIMING_SEARCH_START" -gt 1 ]; then
+  if L88_QUIET=$(_latka88_hover_quiet \
+      "$COMPARE_REF_FRAMES" "$REF_TIMING_SEARCH_START" \
+      "$COMPARE_IMPL_FRAMES" "$IMPL_TIMING_SEARCH_START" \
+      "$TARGET_ROI_PADDING" "$VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP" \
+      "$VIDEO_COMPARE_TARGET_NOISE_ARC_FILTER_ROWS" "$OUT_DIR/target-hover-quiet.json"); then
+    read -r L88_REF_STEP L88_IMPL_STEP L88_BOTH_QUIET <<< "$L88_QUIET"
+    echo "  Hover step (latka 88): ref ${L88_REF_STEP} / impl ${L88_IMPL_STEP} of 255 (floor ${VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP})"
+    if [ "$L88_BOTH_QUIET" = "1" ]; then
+      echo -e "${RED}UNMEASURABLE: hover produced no target-local motion on either side (hover step ref ${L88_REF_STEP} / impl ${L88_IMPL_STEP} of 255, floor ${VIDEO_COMPARE_TARGET_NOISE_ARC_MIN_STEP})${NC}"
+      echo "  Delta frames would compare encoder residue; see target-hover-quiet.json. The per-entry fallback probe judges this entry."
+      exit 2
+    fi
+  else
+    echo "  Hover step (latka 88): not measured; strict comparison kept"
   fi
 fi
 
