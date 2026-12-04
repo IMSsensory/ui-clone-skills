@@ -486,6 +486,15 @@ CHECK_INPUTS: dict[str, CheckInputs] = {
 }
 
 
+# >>> latka 97 (IMSsensory)
+# live-parity-sweep reads REF_DIR/dynamic-regions.json (curated dynamic regions).
+# Its row declared no ref inputs, so editing that file reused a cached verdict.
+# regions.json is declared with it, as for dynamic-behavior-parity.
+CHECK_INPUTS["live-parity-sweep"] = _ci(
+    SRC + PUBLIC, ("dynamic-regions.json", "regions.json")
+)
+# <<< latka 97
+
 def get_check_inputs(check_id: str) -> CheckInputs | None:
     """Declared inputs for a check, or None if the check_id is UNREGISTERED.
 
